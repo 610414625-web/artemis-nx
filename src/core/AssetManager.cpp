@@ -8,6 +8,26 @@
 
 namespace artc {
 
+namespace {
+
+std::filesystem::path from_utf8_relative(const std::string& utf8_rel) {
+#ifdef _WIN32
+    return std::filesystem::u8path(utf8_rel);
+#else
+    return std::filesystem::path(utf8_rel);
+#endif
+}
+
+std::string to_utf8_generic(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return path.generic_u8string();
+#else
+    return path.generic_string();
+#endif
+}
+
+}  // namespace
+
 AssetManager::AssetManager(const Config& config, std::filesystem::path root,
                            WarningSink warning_sink)
     : config_(config),
@@ -40,7 +60,8 @@ AssetManager::AssetManager(const Config& config, std::filesystem::path root,
             rel_ec.clear();
             continue;
         }
-        index_[lower_ascii(relative.generic_string())] = relative.generic_string();
+        const std::string rel_utf8 = to_utf8_generic(relative);
+        index_[lower_ascii(rel_utf8)] = rel_utf8;
     }
 }
 
@@ -64,9 +85,17 @@ bool AssetManager::exists(const std::string& relative) const {
     const std::string lower = lower_ascii(normalized);
     if (index_.find(lower) != index_.end()) return true;
     std::error_code ec;
-    if (std::filesystem::is_regular_file(root_ / normalized, ec)) return true;
-    std::ifstream probe(root_ / normalized, std::ios::binary);
-    return probe.good();
+    const auto exact_path = root_ / from_utf8_relative(normalized);
+    if (std::filesystem::is_regular_file(exact_path, ec)) return true;
+    std::ifstream probe_exact(exact_path, std::ios::binary);
+    if (probe_exact.good()) return true;
+    if (lower != normalized) {
+        const auto lower_path = root_ / from_utf8_relative(lower);
+        if (std::filesystem::is_regular_file(lower_path, ec)) return true;
+        std::ifstream probe_lower(lower_path, std::ios::binary);
+        if (probe_lower.good()) return true;
+    }
+    return false;
 }
 
 std::optional<std::string> AssetManager::resolve(const std::string& relative) const {
@@ -77,12 +106,19 @@ std::optional<std::string> AssetManager::resolve(const std::string& relative) co
         return it->second;
     }
     // Some console filesystems expose files through open/read but not through
-    // std::filesystem directory iteration.  Try the lower-case path directly.
+    // std::filesystem directory iteration.  Try exact case first, then lower-case.
     std::error_code ec;
-    const auto direct = root_ / lower;
-    if (std::filesystem::is_regular_file(direct, ec)) return lower;
-    std::ifstream probe(direct, std::ios::binary);
-    if (probe.good()) return lower;
+    const auto exact = root_ / from_utf8_relative(normalized);
+    if (std::filesystem::is_regular_file(exact, ec)) return normalized;
+    std::ifstream probe_exact(exact, std::ios::binary);
+    if (probe_exact.good()) return normalized;
+
+    if (lower != normalized) {
+        const auto direct = root_ / from_utf8_relative(lower);
+        if (std::filesystem::is_regular_file(direct, ec)) return lower;
+        std::ifstream probe(direct, std::ios::binary);
+        if (probe.good()) return lower;
+    }
     warn("missing resource: " + normalized);
     return std::nullopt;
 }
@@ -94,7 +130,7 @@ std::optional<std::string> AssetManager::resolve_magic(const std::string& magic_
 std::optional<std::string> AssetManager::read_text(const std::string& relative) const {
     auto actual = resolve(relative);
     if (!actual) return std::nullopt;
-    const auto path = root_ / *actual;
+    const auto path = root_ / from_utf8_relative(*actual);
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         warn("cannot open text resource: " + *actual);

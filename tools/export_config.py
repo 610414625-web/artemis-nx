@@ -1,37 +1,287 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Export a portable runner_config.json from the unpacked PC game tree.
+"""Export a portable runner_config.json from an unpacked Artemis PC game tree.
 
-The C++ runner must not hard-code this game's paths, resolution, entry
-script, fonts, character offsets or BGM names.  This tool extracts all of
-those from the game's own configuration tables.
+Standalone script (Python standard library only).  Extracts resolution, entry
+script, fonts, character offsets, path mappings and BGM metadata from the
+game's own `system.ini` and `system/table/list_windows.tbl`.
 
 Usage:
-    .\\.venv\\Scripts\\python.exe cpp_runner\\tools\\export_config.py
+    python tools/export_config.py --root <unpacked_game_dir> --out runner_config.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from runner.assets import AssetIndex, parse_ini
-from runner.luatable import LuaTable, load_file
-
-
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROOT = PROJECT_ROOT / "build_temp" / "pc_unpacked"
-DEFAULT_OUT = PROJECT_ROOT / "cpp_runner" / "runner_config.json"
+DEFAULT_OUT = PROJECT_ROOT / "runner_config.json"
 
 
-def _join(base: str, relative: str) -> str:
-    return (base.rstrip("/") + "/" + relative.lstrip("/")).replace("//", "/")
+# ---------------------------------------------------------------------------
+# Minimal standalone AssetIndex & INI parser
+# ---------------------------------------------------------------------------
+
+class AssetIndex:
+    """Case-insensitive relative-path index over an unpacked game directory."""
+
+    def __init__(self, root: Path, entries: dict[str, Path]) -> None:
+        self.root = root
+        self._entries = entries
+
+    @classmethod
+    def build(cls, root: Path) -> "AssetIndex":
+        entries: dict[str, Path] = {}
+        if root.is_dir():
+            for path in root.rglob("*"):
+                if path.is_file():
+                    rel = path.relative_to(root).as_posix()
+                    entries[rel.lower()] = path
+        return cls(root, entries)
+
+    @staticmethod
+    def _norm(relative: str) -> str:
+        rel = relative.replace("\\", "/").lstrip("/")
+        while rel.startswith("./"):
+            rel = rel[2:]
+        return rel
+
+    def exists_exact(self, relative: str) -> bool:
+        norm = self._norm(relative)
+        if norm.lower() in self._entries:
+            return True
+        return (self.root / norm).is_file()
+
+    def resolve(self, relative: str, kind: str = "file") -> Path:
+        norm = self._norm(relative)
+        hit = self._entries.get(norm.lower())
+        if hit is not None:
+            return hit
+        direct = self.root / norm
+        if direct.is_file():
+            return direct
+        raise FileNotFoundError(f"Missing {kind}: {relative} (under {self.root})")
+
+
+def parse_ini(text: str) -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {}
+    section = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(";") or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            result.setdefault(section, {})
+            continue
+        if "=" in line:
+            key, value = line.split("=", 1)
+            result.setdefault(section, {})[key.strip()] = value.strip().strip('"')
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Minimal standalone Lua-table parser (for Artemis .tbl / .ast files)
+# ---------------------------------------------------------------------------
+
+class LuaTable:
+    def __init__(self) -> None:
+        self.named: dict[str, Any] = {}
+        self.numeric: dict[int, Any] = {}
+        self.array: list[Any] = []
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if isinstance(key, int):
+            return self.numeric.get(key, default)
+        return self.named.get(key, default)
+
+    def to_plain(self) -> Any:
+        if self.named:
+            out: dict[str, Any] = {}
+            for k, v in self.named.items():
+                out[str(k)] = v.to_plain() if isinstance(v, LuaTable) else v
+            for k, v in self.numeric.items():
+                out[str(k)] = v.to_plain() if isinstance(v, LuaTable) else v
+            return out
+        if self.array:
+            return [v.to_plain() if isinstance(v, LuaTable) else v for v in self.array]
+        return {}
+
+
+_TOKEN_RE = re.compile(
+    r"""
+    (?P<WS>\s+)
+    | (?P<LCOMMENT>--\[(?P<lc_eq>=*)\[.*?\](?P=lc_eq)\])
+    | (?P<COMMENT>--[^\n]*)
+    | (?P<LSTRING>\[(?P<ls_eq>=*)\[.*?\](?P=ls_eq)\])
+    | (?P<STRING>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')
+    | (?P<NUMBER>-?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))
+    | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<PUNCT>[{}\[\]=,;:.()])
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+
+
+def _unescape_lua_string(raw: str) -> str:
+    body = raw[1:-1]
+    out: list[str] = []
+    i = 0
+    n = len(body)
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = body[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+                continue
+            if nxt == "x" and i + 3 < n:
+                try:
+                    out.append(chr(int(body[i + 2:i + 4], 16)))
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _LuaParser:
+    def __init__(self, text: str) -> None:
+        self.tokens: list[tuple[str, str]] = []
+        for m in _TOKEN_RE.finditer(text):
+            kind = m.lastgroup
+            if kind in ("WS", "COMMENT", "LCOMMENT") or kind is None:
+                continue
+            self.tokens.append((kind, m.group(0)))
+        self.pos = 0
+
+    def peek(self, offset: int = 0) -> tuple[str, str] | None:
+        idx = self.pos + offset
+        if 0 <= idx < len(self.tokens):
+            return self.tokens[idx]
+        return None
+
+    def next(self) -> tuple[str, str]:
+        tok = self.tokens[self.pos]
+        self.pos += 1
+        return tok
+
+    def expect_punct(self, ch: str) -> None:
+        tok = self.next()
+        if tok != ("PUNCT", ch):
+            raise ValueError(f"Expected '{ch}', got {tok}")
+
+    def parse_assignments(self) -> dict[str, Any]:
+        env: dict[str, Any] = {}
+        while self.pos < len(self.tokens):
+            tok = self.peek()
+            if tok is None:
+                break
+            if tok == ("IDENT", "local"):
+                self.next()
+                continue
+            if tok[0] == "IDENT":
+                name = self.next()[1]
+                # Support dotted assignments like init.foo = ...
+                parts = [name]
+                while self.peek() == ("PUNCT", "."):
+                    self.next()
+                    parts.append(self.next()[1])
+                if self.peek() == ("PUNCT", "="):
+                    self.next()
+                    value = self.parse_value()
+                    if len(parts) == 1:
+                        env[parts[0]] = value
+                    else:
+                        cur = env.setdefault(parts[0], LuaTable())
+                        for part in parts[1:-1]:
+                            if isinstance(cur, LuaTable):
+                                cur = cur.named.setdefault(part, LuaTable())
+                        if isinstance(cur, LuaTable):
+                            cur.named[parts[-1]] = value
+                    if self.peek() == ("PUNCT", ";"):
+                        self.next()
+                    continue
+            # Skip any unexpected top-level token safely
+            self.next()
+        return env
+
+    def parse_value(self) -> Any:
+        tok = self.peek()
+        if tok is None:
+            return None
+        kind, val = tok
+        if tok == ("PUNCT", "{"):
+            return self.parse_table()
+        if kind == "STRING":
+            self.next()
+            return _unescape_lua_string(val)
+        if kind == "LSTRING":
+            self.next()
+            eq_end = val.index("[", 1)
+            return val[eq_end + 1:-(eq_end + 1)]
+        if kind == "NUMBER":
+            self.next()
+            if val.lower().startswith(("0x", "-0x")):
+                return int(val, 16)
+            if "." in val or "e" in val.lower():
+                return float(val)
+            return int(val)
+        if kind == "IDENT":
+            self.next()
+            if val == "true":
+                return True
+            if val == "false":
+                return False
+            if val == "nil":
+                return None
+            return val
+        self.next()
+        return val
+
+    def parse_table(self) -> LuaTable:
+        self.expect_punct("{")
+        table = LuaTable()
+        next_index = 1
+        while self.pos < len(self.tokens):
+            tok = self.peek()
+            if tok is None or tok == ("PUNCT", "}"):
+                if tok is not None:
+                    self.next()
+                break
+            if tok == ("PUNCT", "["):
+                self.next()
+                key = self.parse_value()
+                self.expect_punct("]")
+                self.expect_punct("=")
+                value = self.parse_value()
+                if isinstance(key, int):
+                    table.numeric[key] = value
+                else:
+                    table.named[str(key)] = value
+            elif tok[0] == "IDENT" and self.peek(1) == ("PUNCT", "="):
+                key = self.next()[1]
+                self.next()  # '='
+                value = self.parse_value()
+                table.named[key] = value
+            else:
+                value = self.parse_value()
+                table.numeric[next_index] = value
+                table.array.append(value)
+                next_index += 1
+            if self.peek() in (("PUNCT", ","), ("PUNCT", ";")):
+                self.next()
+        return table
 
 
 def _read_text(path: Path) -> str:
@@ -44,7 +294,21 @@ def _read_text(path: Path) -> str:
     return data.decode("latin-1")
 
 
-def _fgpos_to_json(table: LuaTable) -> dict[str, dict[str, list[int]]]:
+def load_lua_file(path: Path) -> dict[str, Any]:
+    return _LuaParser(_read_text(path)).parse_assignments()
+
+
+# ---------------------------------------------------------------------------
+# Config builder
+# ---------------------------------------------------------------------------
+
+def _join(base: str, relative: str) -> str:
+    return (base.rstrip("/") + "/" + relative.lstrip("/")).replace("//", "/")
+
+
+def _fgpos_to_json(table: LuaTable | None) -> dict[str, dict[str, list[int]]]:
+    if not isinstance(table, LuaTable):
+        return {}
     result: dict[str, dict[str, list[int]]] = {}
     for head, entries in table.named.items():
         if not isinstance(entries, LuaTable):
@@ -60,8 +324,10 @@ def _fgpos_to_json(table: LuaTable) -> dict[str, dict[str, list[int]]]:
     return result
 
 
-def _extra_bgm_to_json(csv_table: LuaTable, index: AssetIndex,
+def _extra_bgm_to_json(csv_table: LuaTable | None, index: AssetIndex,
                        sound_base: str, sound_ext: str) -> dict[str, Any]:
+    if not isinstance(csv_table, LuaTable):
+        return {}
     extra = csv_table.get("extra_bgm")
     if not isinstance(extra, LuaTable):
         return {}
@@ -90,25 +356,28 @@ def _extra_bgm_to_json(csv_table: LuaTable, index: AssetIndex,
 
 def build_config(root: Path) -> dict[str, Any]:
     index = AssetIndex.build(root)
-    system_ini_path = index.resolve("system.ini", kind="system.ini")
-    system_ini = parse_ini(_read_text(system_ini_path))
-    windows = system_ini.get("WINDOWS", {})
-    table_path = index.resolve("system/table/list_windows.tbl", kind="config")
-    assignments = load_file(table_path)
+    windows: dict[str, str] = {}
+    if index.exists_exact("system.ini"):
+        system_ini = parse_ini(_read_text(index.resolve("system.ini", kind="system.ini")))
+        windows = system_ini.get("WINDOWS", {})
+
+    assignments: dict[str, Any] = {}
+    for tbl_candidate in ("system/table/list_windows.tbl", "system/table/list_common.tbl"):
+        if index.exists_exact(tbl_candidate):
+            assignments.update(load_lua_file(index.resolve(tbl_candidate, kind="config")))
+
     init = assignments.get("init")
     csv = assignments.get("csv")
     fgpos = assignments.get("fgpos")
-    if not all(isinstance(value, LuaTable) for value in (init, csv, fgpos)):
-        raise ValueError("list_windows.tbl is missing init/csv/fgpos")
+    if not isinstance(init, LuaTable):
+        init = LuaTable()
 
-    system = init.get("system")
-    mpath = init.get("mpath")
-    lang = init.get("lang")
-    if not all(isinstance(value, LuaTable) for value in (system, mpath, lang)):
-        raise ValueError("init.system/init.mpath/init.lang is missing")
+    system = init.get("system") if isinstance(init.get("system"), LuaTable) else LuaTable()
+    mpath = init.get("mpath") if isinstance(init.get("mpath"), LuaTable) else LuaTable()
+    lang = init.get("lang") if isinstance(init.get("lang"), LuaTable) else LuaTable()
 
-    image_base = str(system.get("image_path", "image/xga/"))
-    sound_base = str(system.get("sound_path", "sound/ogg/"))
+    image_base = str(system.get("image_path", "image/"))
+    sound_base = str(system.get("sound_path", "sound/"))
     ui_base = str(system.get("ui_path", "pc/"))
     movie_base = str(system.get("movie_path", "movie/"))
     lang_dir = str(lang.get("ja", "uija/"))
@@ -117,13 +386,11 @@ def build_config(root: Path) -> dict[str, Any]:
     rule_ext = str(system.get("rule_ext", ".png"))
     script_base = "script/"
 
-    width = int(windows.get("WIDTH", system.get("game_width", 1024)))
-    height = int(windows.get("HEIGHT", system.get("game_height", 768)))
+    width = int(windows.get("WIDTH", system.get("game_width", 1280)))
+    height = int(windows.get("HEIGHT", system.get("game_height", 720)))
 
     image_magic = mpath.get("image")
     sound_magic = mpath.get("sound")
-    if not isinstance(image_magic, LuaTable) or not isinstance(sound_magic, LuaTable):
-        raise ValueError("init.mpath.image/sound is missing")
 
     path_mappings: dict[str, str] = {
         "script": script_base,
@@ -135,39 +402,42 @@ def build_config(root: Path) -> dict[str, Any]:
         ":ui/": _join(ui_base, lang_dir),
         ":script/": script_base,
     }
-    for key, relative in image_magic.named.items():
-        if isinstance(relative, str):
-            path_mappings[f":{key}/"] = _join(image_base, relative + "/")
-    for key, relative in sound_magic.named.items():
-        if isinstance(relative, str):
-            path_mappings[f":{key}/"] = _join(sound_base, relative + "/")
+    if isinstance(image_magic, LuaTable):
+        for key, relative in image_magic.named.items():
+            if isinstance(relative, str):
+                path_mappings[f":{key}/"] = _join(image_base, relative + "/")
+    if isinstance(sound_magic, LuaTable):
+        for key, relative in sound_magic.named.items():
+            if isinstance(relative, str):
+                path_mappings[f":{key}/"] = _join(sound_base, relative + "/")
 
-    title = init.get("game_title") or windows.get("TITLE") or "Artemis Game"
+    title = init.get("game_title") or windows.get("TITLE") or root.name or "Artemis Game"
     font = init.get("font01")
     if not isinstance(font, str):
         font = "font/GenJyuuGothic-Monospace-Bold.ttf"
 
-    # The textbox image is named by the game's own csv.mw table.
     ui_textbox = None
-    mw = csv.get("mw")
-    if isinstance(mw, LuaTable):
-        bg01 = mw.get("bg01")
-        if isinstance(bg01, LuaTable):
-            file_name = bg01.get("file")
-            if isinstance(file_name, str):
-                ui_textbox = _join(path_mappings[":ui/"], file_name + ".png")
+    if isinstance(csv, LuaTable):
+        mw = csv.get("mw")
+        if isinstance(mw, LuaTable):
+            bg01 = mw.get("bg01")
+            if isinstance(bg01, LuaTable):
+                file_name = bg01.get("file")
+                if isinstance(file_name, str):
+                    ui_textbox = _join(path_mappings[":ui/"], file_name + ".png")
 
-    font_layout = csv.get("font")
+    font_layout = csv.get("font") if isinstance(csv, LuaTable) else None
     font_layout_json = font_layout.to_plain() if isinstance(font_layout, LuaTable) else {}
 
     entry = "gamestart.ast"
     if not index.exists_exact(script_base + entry):
         raise ValueError(f"entry script not found: {script_base + entry}")
 
+    script_dir = root / "script"
     scripts = sorted(
         path.relative_to(root).as_posix()
-        for path in (root / "script").glob("*.ast")
-    )
+        for path in script_dir.glob("*.ast")
+    ) if script_dir.is_dir() else []
 
     config: dict[str, Any] = {
         "schema_version": 1,
@@ -177,8 +447,8 @@ def build_config(root: Path) -> dict[str, Any]:
         "entry_script": entry,
         "script_base": script_base,
         "default_font": font,
-        "fgpos_table": _fgpos_to_json(fgpos),
-        "extra_bgm": _extra_bgm_to_json(csv, index, sound_base, sound_ext),
+        "fgpos_table": _fgpos_to_json(fgpos if isinstance(fgpos, LuaTable) else None),
+        "extra_bgm": _extra_bgm_to_json(csv if isinstance(csv, LuaTable) else None, index, sound_base, sound_ext),
         "path_mappings": dict(sorted(path_mappings.items())),
         "font_layout": font_layout_json,
         "ui": {

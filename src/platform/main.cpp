@@ -33,6 +33,10 @@ namespace {
 
 // Boot trace: written before anything else so a crash in init is still visible.
 #ifdef __SWITCH__
+void tlog_reset() {
+    std::ofstream log("sdmc:/artemis_boot.log", std::ios::trunc);
+}
+
 void tlog(const std::string& message) {
     std::ofstream log("sdmc:/artemis_boot.log", std::ios::app);
     if (log) {
@@ -41,6 +45,7 @@ void tlog(const std::string& message) {
     }
 }
 #else
+void tlog_reset() {}
 void tlog(const std::string&) {}
 #endif
 
@@ -79,7 +84,7 @@ Options parse_options(int argc, char** argv) {
     options.save_dir = "sdmc:/switch/artemis_runner/saves";
 #else
     options.root = "build_temp/pc_unpacked";
-    options.config = "cpp_runner/runner_config.json";
+    options.config = "runner_config.json";
     options.games_dir = "games";
     options.save_dir = "saves";
 #endif
@@ -173,6 +178,7 @@ int run_selector(SDL_Window* window, const std::vector<artc::GameEntry>& games,
 
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
+    tlog_reset();
     tlog("=== main entry ===");
     bool romfs_mounted = false;
 #ifdef __SWITCH__
@@ -226,7 +232,7 @@ int main(int argc, char** argv) {
     int exit_code = 0;
     SDL_Window* window = nullptr;
 #ifdef __SWITCH__
-    std::ofstream debug_log("sdmc:/artemis_debug.log", std::ios::app);
+    std::ofstream debug_log("sdmc:/artemis_debug.log", std::ios::trunc);
     if (debug_log) {
         debug_log << "boot root=" << options.root << " config=" << options.config << "\n";
         debug_log.flush();

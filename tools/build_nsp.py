@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DEVKITPRO = Path(os.environ.get("DEVKITPRO", r"C:\msys64\opt\devkitpro"))
 TITLE_ID = "0100999012340000"
-TITLE_NAME = "アイベヤ"
+TITLE_NAME = "Artemis Game"
 AUTHOR = "Artemis-NX"
 VERSION = "1.0.0"
 
@@ -193,7 +193,7 @@ def write_npdm_json(path: Path, title_id: str) -> None:
     path.write_text(json.dumps(npdm, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def make_batch(out: Path, title_id: str) -> None:
+def make_batch(out: Path, title_id: str, output_name: str) -> None:
     batch = f"""@echo off
 setlocal EnableExtensions
 rem Place prod.keys next to this file, then double-click.
@@ -246,9 +246,9 @@ if not "%PACK_RESULT%"=="0" (
 )
 
 for %%F in ("%STAGE%\\nsp\\*.nsp") do (
-  move /Y "%%F" "%ROOT%..\\aibeya_switch.nsp" >nul
+  move /Y "%%F" "%ROOT%..\\{output_name}.nsp" >nul
 )
-echo [OK] output\\aibeya_switch.nsp
+echo [OK] output\\{output_name}.nsp
 pause
 """
     (out / "build_nsp_with_keys.bat").write_text(batch, encoding="utf-8")
@@ -258,11 +258,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Stage an Artemis-NX NSP build")
     parser.add_argument("--source", default=str(ROOT / "build_temp" / "pc_unpacked"))
     parser.add_argument("--out", default=str(ROOT / "output" / "nsp_build"))
-    parser.add_argument("--elf", default=str(ROOT / "cpp_runner" / "build-switch" / "src" / "platform" / "artemis_runner.elf"))
+    parser.add_argument("--elf", default=str(ROOT / "build-switch" / "src" / "platform" / "artemis_runner.elf"))
     parser.add_argument("--title-id", default=TITLE_ID)
     parser.add_argument("--title", default=TITLE_NAME)
     parser.add_argument("--author", default=AUTHOR)
     parser.add_argument("--version", default=VERSION)
+    parser.add_argument("--output-name", default="artemis_switch")
     parser.add_argument("--keys")
     parser.add_argument("--packer")
     parser.add_argument("--icon-source")
@@ -282,14 +283,25 @@ def main() -> int:
     control.mkdir(parents=True, exist_ok=True)
 
     if args.refresh_romfs or not (romfs / "runner_config.json").is_file():
-        run([
-            sys.executable,
-            ROOT / "scripts" / "prepare_romfs.py",
-            "--source", source,
-            "--output", romfs,
-            "--report", out / "romfs_report.json",
-            "--clean",
-        ])
+        prepare_script = ROOT / "scripts" / "prepare_romfs.py"
+        if prepare_script.is_file():
+            run([
+                sys.executable,
+                prepare_script,
+                "--source", source,
+                "--output", romfs,
+                "--report", out / "romfs_report.json",
+                "--clean",
+            ])
+        else:
+            romfs.mkdir(parents=True, exist_ok=True)
+            run([
+                sys.executable,
+                ROOT / "tools" / "export_config.py",
+                "--root", source,
+                "--out", romfs / "runner_config.json",
+            ])
+            print(f"[info] generated {romfs / 'runner_config.json'} (copy game assets into {romfs} before packing)")
     else:
         print(f"romfs: reuse {romfs}")
 
@@ -304,12 +316,7 @@ def main() -> int:
                     shutil.copy2(path, target)
             print(f"chs overlay: {chs_dir}")
         else:
-            cpk = source / "aibeya.cpk"
-            if cpk.is_file():
-                print("[warn] aibeya.cpk found but no CPK extractor is installed.")
-                print("[warn] extract it to a directory and pass --chs-dir <dir>.")
-            else:
-                print("[warn] --with-chs requested but aibeya.cpk/chs overlay was not found")
+            print("[warn] --with-chs requested but --chs-dir was not provided or does not exist")
 
     elf = Path(args.elf)
     if not elf.is_file():
@@ -317,7 +324,7 @@ def main() -> int:
             raise SystemExit(f"missing Switch ELF: {elf}")
         print("Switch ELF missing; invoking build_switch.sh")
         bash = Path(r"C:\msys64\usr\bin\bash.exe")
-        run([bash, ROOT / "cpp_runner" / "tools" / "build_switch.sh"])
+        run([bash, ROOT / "tools" / "build_switch.sh"])
     if not elf.is_file():
         raise SystemExit(f"Switch ELF still missing: {elf}")
 
@@ -369,7 +376,7 @@ def main() -> int:
         if packer.resolve() != local_packer.resolve():
             shutil.copy2(packer, local_packer)
         packer = local_packer
-    make_batch(out, args.title_id)
+    make_batch(out, args.title_id, args.output_name)
     if keys:
         print(f"keys: {keys}")
     else:
@@ -418,7 +425,7 @@ def main() -> int:
                 # on hardware (Eden still runs it). Keep it out of the final
                 # artifact path so it can never silently replace the hacPack
                 # build produced by scripts/build_nsp_hacpack.ps1.
-                staging_nsp = ROOT / "output" / "aibeya_switch_staging.nsp"
+                staging_nsp = ROOT / "output" / f"{args.output_name}_staging.nsp"
                 shutil.copy2(produced[0], staging_nsp)
                 print(f"staging NSP (NO ticket, hardware cannot launch): {staging_nsp}")
             else:
