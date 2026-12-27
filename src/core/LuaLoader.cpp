@@ -325,72 +325,95 @@ AstScript parse_ast(const std::string& path, const nlohmann::json& root) {
     return script;
 }
 
-std::string read_file(const std::filesystem::path& path) {
+bool read_file_safe(const std::filesystem::path& path, std::string& out, std::string& error) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot read AST: " + path.string());
+    if (!in) {
+        error = "cannot read AST: " + path.string();
+        return false;
+    }
     in.seekg(0, std::ios::end);
     const auto size = in.tellg();
     if (size < 0 || size > 16 * 1024 * 1024) {
-        throw std::runtime_error("AST is too large: " + path.string());
+        error = "AST is too large: " + path.string();
+        return false;
     }
     in.seekg(0, std::ios::beg);
-    std::string data(static_cast<std::size_t>(size), '\0');
-    in.read(data.data(), static_cast<std::streamsize>(data.size()));
-    if (!in) throw std::runtime_error("cannot read AST: " + path.string());
-    return data;
+    out.assign(static_cast<std::size_t>(size), '\0');
+    in.read(out.data(), static_cast<std::streamsize>(out.size()));
+    if (!in) {
+        error = "cannot read AST: " + path.string();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
 
-AstScript LuaLoader::load_ast(const std::filesystem::path& path) const {
-    const std::string source = read_file(path);
+bool LuaLoader::load_ast_safe(const std::filesystem::path& path, AstScript& out,
+                              std::string* error) const {
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = msg;
+        return false;
+    };
+    std::string source;
+    std::string io_err;
+    if (!read_file_safe(path, source, io_err)) return fail(io_err);
+
     LuaBudget budget;
     lua_State* L = lua_newstate(lua_allocator, &budget);
-    if (!L) throw std::runtime_error("cannot create Lua state");
-    try {
-        luaL_requiref(L, "_G", luaopen_base, 1);
-        lua_pop(L, 1);
-        luaL_requiref(L, LUA_TABLIBNAME, luaopen_table, 1);
-        lua_pop(L, 1);
-        luaL_requiref(L, LUA_STRLIBNAME, luaopen_string, 1);
-        lua_pop(L, 1);
-        luaL_requiref(L, LUA_MATHLIBNAME, luaopen_math, 1);
-        lua_pop(L, 1);
-        luaL_requiref(L, LUA_UTF8LIBNAME, luaopen_utf8, 1);
-        lua_pop(L, 1);
+    if (!L) return fail("cannot create Lua state");
 
-        for (const char* name : {"dofile", "loadfile", "load", "require",
-                                 "collectgarbage", "print", "io", "os",
-                                 "package", "debug"}) {
-            lua_pushnil(L);
-            lua_setglobal(L, name);
-        }
-        lua_sethook(L, instruction_hook, LUA_MASKCOUNT, kInstructionCount);
+    luaL_requiref(L, "_G", luaopen_base, 1);
+    lua_pop(L, 1);
+    luaL_requiref(L, LUA_TABLIBNAME, luaopen_table, 1);
+    lua_pop(L, 1);
+    luaL_requiref(L, LUA_STRLIBNAME, luaopen_string, 1);
+    lua_pop(L, 1);
+    luaL_requiref(L, LUA_MATHLIBNAME, luaopen_math, 1);
+    lua_pop(L, 1);
+    luaL_requiref(L, LUA_UTF8LIBNAME, luaopen_utf8, 1);
+    lua_pop(L, 1);
 
-        const int loaded = luaL_loadbufferx(L, source.data(), source.size(),
-                                            path.string().c_str(), "t");
-        if (loaded != LUA_OK) {
-            const std::string error = lua_error_message(L);
-            throw std::runtime_error("AST load error: " + error);
-        }
-        const int status = lua_pcall(L, 0, 0, 0);
-        if (status != LUA_OK) {
-            const std::string error = lua_error_message(L);
-            throw std::runtime_error("AST execute error: " + error);
-        }
-        lua_getglobal(L, "ast");
-        if (!lua_istable(L, -1)) {
-            throw std::runtime_error("AST file did not define a table 'ast'");
-        }
-        nlohmann::json root = nlohmann::json::object();
-        root["ast"] = table_to_json(L, -1, 0);
-        lua_close(L);
-        L = nullptr;
-        return parse_ast(path.string(), root);
-    } catch (...) {
-        if (L) lua_close(L);
-        throw;
+    for (const char* name : {"dofile", "loadfile", "load", "require",
+                             "collectgarbage", "print", "io", "os",
+                             "package", "debug"}) {
+        lua_pushnil(L);
+        lua_setglobal(L, name);
     }
+    lua_sethook(L, instruction_hook, LUA_MASKCOUNT, kInstructionCount);
+
+    const int loaded = luaL_loadbufferx(L, source.data(), source.size(),
+                                        path.string().c_str(), "t");
+    if (loaded != LUA_OK) {
+        const std::string err = lua_error_message(L);
+        lua_close(L);
+        return fail("AST load error: " + err);
+    }
+    const int status = lua_pcall(L, 0, 0, 0);
+    if (status != LUA_OK) {
+        const std::string err = lua_error_message(L);
+        lua_close(L);
+        return fail("AST execute error: " + err);
+    }
+    lua_getglobal(L, "ast");
+    if (!lua_istable(L, -1)) {
+        lua_close(L);
+        return fail("AST file did not define a table 'ast'");
+    }
+    nlohmann::json root = nlohmann::json::object();
+    root["ast"] = table_to_json(L, -1, 0);
+    lua_close(L);
+    out = parse_ast(path.string(), root);
+    return true;
+}
+
+AstScript LuaLoader::load_ast(const std::filesystem::path& path) const {
+    AstScript out;
+    std::string error;
+    if (!load_ast_safe(path, out, &error)) {
+        throw std::runtime_error(error);
+    }
+    return out;
 }
 
 }  // namespace artc

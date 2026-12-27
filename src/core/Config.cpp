@@ -1,47 +1,106 @@
 #include "Config.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <stdexcept>
 
 namespace artc {
 
 namespace {
-std::string require_string(const nlohmann::json& j, const char* key,
-                           const std::string& context) {
-    if (!j.contains(key) || !j.at(key).is_string()) {
-        throw std::runtime_error(context + ": missing string field '" + key + "'");
+
+std::string sanitize_save_id(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch)) {
+            out.push_back(static_cast<char>(std::tolower(ch)));
+        } else if ((ch == '_' || ch == '-' || ch == ' ') && !out.empty() && out.back() != '_') {
+            out.push_back('_');
+        }
     }
-    return j.at(key).get<std::string>();
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    if (out.size() >= 3) return out.substr(0, 48);
+    // Non-ASCII title (e.g. Japanese/Chinese): derive deterministic ASCII ID via FNV-1a
+    std::uint32_t hash = 2166136261u;
+    for (unsigned char ch : raw) {
+        hash ^= ch;
+        hash *= 16777619u;
+    }
+    char buf[24]{};
+    std::snprintf(buf, sizeof(buf), "game_%08x", hash);
+    return buf;
 }
 
-int require_int(const nlohmann::json& j, const char* key,
-                const std::string& context) {
-    if (!j.contains(key) || !j.at(key).is_number_integer()) {
-        throw std::runtime_error(context + ": missing integer field '" + key + "'");
-    }
-    return j.at(key).get<int>();
-}
 }  // namespace
 
-Config Config::load(const std::filesystem::path& path) {
+std::optional<Config> Config::load_safe(const std::filesystem::path& path,
+                                        std::string* error) {
+    auto fail = [&](const std::string& msg) -> std::optional<Config> {
+        if (error) *error = msg;
+        return std::nullopt;
+    };
     std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        throw std::runtime_error("cannot open runner config: " + path.string());
+    if (!in) return fail("cannot open runner config: " + path.string());
+    nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        return fail("invalid runner config JSON: " + path.string());
     }
-    nlohmann::json j;
-    try {
-        in >> j;
-    } catch (const std::exception& e) {
-        throw std::runtime_error("invalid runner config JSON: " + std::string(e.what()));
-    }
+    auto get_str = [&](const char* key, std::string& out) -> bool {
+        if (!j.contains(key) || !j.at(key).is_string()) return false;
+        out = j.at(key).get<std::string>();
+        return true;
+    };
+    auto get_int = [&](const char* key, int& out) -> bool {
+        if (!j.contains(key) || !j.at(key).is_number_integer()) return false;
+        out = j.at(key).get<int>();
+        return true;
+    };
+
     Config c;
     c.source_path_ = path;
-    c.window_title_ = require_string(j, "window_title", path.string());
-    c.logical_width_ = require_int(j, "logical_width", path.string());
-    c.logical_height_ = require_int(j, "logical_height", path.string());
-    c.entry_script_ = require_string(j, "entry_script", path.string());
-    c.default_font_ = require_string(j, "default_font", path.string());
+    if (!get_str("window_title", c.window_title_)) return fail("missing window_title");
+    if (!get_int("logical_width", c.logical_width_)) return fail("missing logical_width");
+    if (!get_int("logical_height", c.logical_height_)) return fail("missing logical_height");
+    if (!get_str("entry_script", c.entry_script_)) return fail("missing entry_script");
+    if (!get_str("default_font", c.default_font_)) return fail("missing default_font");
+
+    if (j.contains("save_id") && j["save_id"].is_string() && !j["save_id"].get<std::string>().empty()) {
+        c.save_id_ = sanitize_save_id(j["save_id"].get<std::string>());
+    } else {
+        c.save_id_ = sanitize_save_id(c.window_title_);
+    }
+    if (j.contains("brand_voice") && j["brand_voice"].is_string()) {
+        c.brand_voice_ = j["brand_voice"].get<std::string>();
+    }
+    if (j.contains("voice_prefixes") && j["voice_prefixes"].is_array()) {
+        for (const auto& v : j["voice_prefixes"]) {
+            if (v.is_string()) c.voice_prefixes_.push_back(v.get<std::string>());
+        }
+    }
+    if (j.contains("map_routes") && j["map_routes"].is_array()) {
+        for (const auto& item : j["map_routes"]) {
+            if (!item.is_object()) continue;
+            MapRouteDef route;
+            route.var = item.value("var", "");
+            route.label = item.value("label", "");
+            if (item.contains("places") && item["places"].is_array()) {
+                for (const auto& p : item["places"]) {
+                    if (p.is_number_integer()) route.places.push_back(p.get<int>());
+                }
+            }
+            if (item.contains("scripts") && item["scripts"].is_array()) {
+                for (const auto& s : item["scripts"]) {
+                    if (s.is_string()) route.scripts.push_back(s.get<std::string>());
+                }
+            }
+            if (!route.var.empty() && !route.scripts.empty()) {
+                c.map_routes_.push_back(std::move(route));
+            }
+        }
+    }
 
     if (j.contains("script_base") && j["script_base"].is_string()) {
         c.script_base_ = j["script_base"].get<std::string>();
@@ -154,9 +213,16 @@ Config Config::load(const std::filesystem::path& path) {
     }
 
     if (c.entry_script_.empty() || c.script_base_.empty()) {
-        throw std::runtime_error("runner config has empty entry_script/script_base");
+        return fail("runner config has empty entry_script/script_base");
     }
     return c;
+}
+
+Config Config::load(const std::filesystem::path& path) {
+    std::string error;
+    auto loaded = load_safe(path, &error);
+    if (!loaded) throw std::runtime_error(error);
+    return std::move(*loaded);
 }
 
 std::optional<FgPosition> Config::fg_position(const std::string& head,

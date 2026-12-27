@@ -439,9 +439,38 @@ def build_config(root: Path) -> dict[str, Any]:
         for path in script_dir.glob("*.ast")
     ) if script_dir.is_dir() else []
 
+    # Auto-derive ASCII save_id for per-game save isolation on Switch
+    raw_id = re.sub(r"[^a-zA-Z0-9]+", "_", root.name).strip("_").lower()
+    if len(raw_id) < 3:
+        import zlib
+        raw_id = f"game_{zlib.crc32(str(title).encode('utf-8')) & 0xFFFFFFFF:08x}"
+
+    # Auto-detect optional brand voice file (avoid hardcoding a single game's path)
+    brand_voice = ""
+    sysvo_dir = root / "sound" / "ogg" / "sysse" / "vo"
+    if sysvo_dir.is_dir():
+        for cand in sorted(sysvo_dir.glob("*brand*.ogg")):
+            brand_voice = cand.relative_to(root).as_posix()
+            break
+
+    # Auto-extract per-character voice prefixes from ui_config4 (chsl01..chsl10)
+    voice_prefixes: list[str] = []
+    if isinstance(csv, LuaTable):
+        cfg4 = csv.get("ui_config4")
+        if isinstance(cfg4, LuaTable):
+            for idx in range(1, 11):
+                entry_tbl = cfg4.get(f"chsl{idx:02d}")
+                if isinstance(entry_tbl, LuaTable):
+                    ch_def = entry_tbl.get("def")
+                    if isinstance(ch_def, str) and ch_def:
+                        voice_prefixes.append(ch_def)
+
     config: dict[str, Any] = {
         "schema_version": 1,
+        "save_id": raw_id,
         "window_title": str(title),
+        "brand_voice": brand_voice,
+        "voice_prefixes": voice_prefixes,
         "logical_width": width,
         "logical_height": height,
         "entry_script": entry,

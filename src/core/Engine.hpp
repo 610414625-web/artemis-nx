@@ -61,8 +61,10 @@ private:
     LuaLoader& loader_;
 
     std::map<std::string, AstScript> scripts_;
+    std::deque<std::string> script_lru_;
     std::string script_name_;
     AstScript* script_ = nullptr;
+    std::vector<nlohmann::json> select_back_stack_;
 
     int block_index_ = 1;
     int command_index_ = 0;
@@ -93,6 +95,7 @@ private:
 
     void cmd_bg(const Command& command);
     void cmd_fg(const Command& command);
+    void cmd_fgf(const Command& command);
     void cmd_cgdel(const Command& command);
     void cmd_bgm(const Command& command);
     void cmd_se(const Command& command);

@@ -107,15 +107,23 @@ void AudioPlayer::play(const std::vector<AudioCommand>& commands) {
                 Mix_HaltChannel(0);
                 break;
             case AudioKind::Voice: {
-                // Apply per-character voice toggle & volume (Raspberry Cube prefixes)
+                // Apply per-character voice toggle & volume (from config.voice_prefixes,
+                // falling back to Raspberry Cube prefixes when unspecified).
                 float char_scale = 1.0f;
                 bool char_enabled = true;
-                static const char* prefixes[10] = {
+                static const char* default_prefixes[10] = {
                     "/rur", "/mik", "/you", "/min", "/mai",
                     "/pow", "/ei",  "/mobo","/mobw","/mobm",
                 };
-                for (int ci = 0; ci < 10; ++ci) {
-                    if (command.path.find(prefixes[ci]) != std::string::npos) {
+                const auto& cfg_prefixes = config_.voice_prefixes();
+                const std::size_t count = cfg_prefixes.empty()
+                                              ? 10u
+                                              : std::min<std::size_t>(10u, cfg_prefixes.size());
+                for (std::size_t ci = 0; ci < count; ++ci) {
+                    const std::string pat = cfg_prefixes.empty()
+                                                ? std::string(default_prefixes[ci])
+                                                : ("/" + cfg_prefixes[ci]);
+                    if (command.path.find(pat) != std::string::npos) {
                         char_enabled = char_voice_on_[ci];
                         char_scale = char_voice_vol_[ci];
                         break;

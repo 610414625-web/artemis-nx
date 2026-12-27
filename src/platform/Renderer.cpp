@@ -521,7 +521,7 @@ void Renderer::draw_pause_menu(const std::vector<std::string>& items, int cursor
 }
 
 void Renderer::draw_save_menu(const std::vector<SaveSlotInfo>& slots, int cursor,
-                              bool save_mode) {
+                              bool save_mode, int page, int total_pages) {
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
     SDL_RenderClear(renderer_);
     const std::string base = config_.resolve_magic(":ui/");
@@ -535,8 +535,11 @@ void Renderer::draw_save_menu(const std::vector<SaveSlotInfo>& slots, int cursor
         const SDL_Color brown{120, 96, 68, 255};
         const SDL_Color pink{185, 86, 112, 255};
         const SDL_Color no_ol{0, 0, 0, 0};
-        // Top page indicator "001 / 001" centered between arrows (x=746..1123)
-        draw_outlined(select_font_, "001 / 001", brown, no_ol, 855, 22);
+        // Top page indicator "001 / 010" centered between arrows (x=746..1123)
+        char page_buf[32]{};
+        std::snprintf(page_buf, sizeof(page_buf), "%03d / %03d",
+                      std::max(1, page), std::max(1, total_pages));
+        draw_outlined(select_font_, page_buf, brown, no_ol, 855, 22);
 
         static const int xs[] = {31, 439, 847};
         static const int ys[] = {82, 221, 360, 499};
@@ -554,7 +557,8 @@ void Renderer::draw_save_menu(const std::vector<SaveSlotInfo>& slots, int cursor
                 }
             }
             char num_buf[24]{};
-            std::snprintf(num_buf, sizeof(num_buf), "No.001-%02d", slot.slot);
+            std::snprintf(num_buf, sizeof(num_buf), "No.%03d-%02d",
+                          std::max(1, page), i + 1);
             draw_outlined(osd_font_, num_buf, brown, no_ol, x + 186, y + 8);
             if (slot.exists) {
                 if (!slot.saved_at.empty()) {
@@ -632,6 +636,77 @@ void Renderer::draw_save_menu(const std::vector<SaveSlotInfo>& slots, int cursor
     draw_sprite(base + "save/bt_qload", 733, 727, 100, 33);
     draw_sprite(base + "save/bt_return", 886, 727, 79, 33);
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_NONE);
+}
+
+void Renderer::draw_backlog(const std::vector<BacklogItem>& items, int scroll, int cursor) {
+    SDL_SetRenderDrawColor(renderer_, 20, 18, 26, 255);
+    SDL_RenderClear(renderer_);
+    const std::string base = config_.resolve_magic(":ui/");
+    const int lw = config_.logical_width();
+    const int lh = config_.logical_height();
+    const bool has_bg = assets_.exists(base + "blog/bg.png");
+    if (has_bg) {
+        draw_sprite(base + "blog/bg", 0, 0, lw, lh);
+    } else {
+        SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer_, 28, 24, 36, 245);
+        SDL_Rect full{0, 0, lw, lh};
+        SDL_RenderFillRect(renderer_, &full);
+        SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_NONE);
+    }
+
+    const SDL_Color no_ol{0, 0, 0, 0};
+    const SDL_Color title_col = has_bg ? SDL_Color{155, 86, 112, 255} : SDL_Color{255, 220, 232, 255};
+    const SDL_Color name_col = has_bg ? SDL_Color{185, 76, 110, 255} : SDL_Color{255, 175, 200, 255};
+    const SDL_Color text_col = has_bg ? SDL_Color{86, 68, 56, 255} : SDL_Color{245, 242, 248, 255};
+    const SDL_Color hint_col = has_bg ? SDL_Color{120, 98, 80, 255} : SDL_Color{200, 195, 210, 255};
+
+    draw_outlined(menu_font_, "BACKLOG", title_col, no_ol, 64, 24);
+    char count_buf[48]{};
+    std::snprintf(count_buf, sizeof(count_buf), "%d / %d",
+                  items.empty() ? 0 : (cursor + 1), static_cast<int>(items.size()));
+    draw_outlined(osd_font_, count_buf, hint_col, no_ol, lw - 160, 34);
+
+    constexpr int kRows = 5;
+    const int row_h = 104;
+    const int start_y = 86;
+    const int card_x = 64;
+    const int card_w = lw - 128;
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+    for (int r = 0; r < kRows; ++r) {
+        const int idx = scroll + r;
+        if (idx < 0 || idx >= static_cast<int>(items.size())) break;
+        const int y = start_y + r * (row_h + 10);
+        const bool sel = (idx == cursor);
+        SDL_Rect card{card_x, y, card_w, row_h};
+        if (sel) {
+            SDL_SetRenderDrawColor(renderer_, 255, 110, 155, has_bg ? 55 : 95);
+            SDL_RenderFillRect(renderer_, &card);
+            SDL_SetRenderDrawColor(renderer_, 235, 80, 130, 240);
+            SDL_RenderDrawRect(renderer_, &card);
+        } else {
+            SDL_SetRenderDrawColor(renderer_, has_bg ? 255 : 46, has_bg ? 250 : 42,
+                                   has_bg ? 248 : 58, has_bg ? 170 : 185);
+            SDL_RenderFillRect(renderer_, &card);
+            SDL_SetRenderDrawColor(renderer_, 190, 165, 175, 110);
+            SDL_RenderDrawRect(renderer_, &card);
+        }
+        const auto& item = items[idx];
+        if (!item.speaker.empty()) {
+            draw_outlined(menu_font_, item.speaker, name_col, no_ol, card_x + 18, y + 10);
+        }
+        if (item.has_voice) {
+            draw_outlined(osd_font_, "[VOICE]", name_col, no_ol, card_x + card_w - 92, y + 14);
+        }
+        const auto lines = wrap_text_cached(osd_font_, item.text, card_w - 220);
+        for (std::size_t li = 0; li < lines.size() && li < 2; ++li) {
+            draw_outlined(osd_font_, lines[li], text_col, no_ol,
+                          card_x + 180, y + 18 + static_cast<int>(li) * 26);
+        }
+    }
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_NONE);
+    draw_outlined(osd_font_, "A: Voice Replay   Y: Jump Here   L/R: Page   B: Back",
+                  hint_col, no_ol, 64, lh - 36);
 }
 
 void Renderer::draw_settings(const UserSettings& settings, int cursor, int page) {
@@ -1300,6 +1375,33 @@ void Renderer::draw_textbox(const GameSnapshot& snapshot) {
         SDL_Rect box{0, config_.logical_height() - 190, config_.logical_width(), 190};
         SDL_RenderFillRect(renderer_, &box);
         SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_NONE);
+    }
+
+    if (snapshot.fg_face.active && !snapshot.fg_face.body.empty()) {
+        if (SDL_Texture* fbody = textures_->get(path_of(assets_, snapshot.fg_face.body))) {
+            int fw = 0, fh = 0;
+            SDL_QueryTexture(fbody, nullptr, nullptr, &fw, &fh);
+            if (fw > 0 && fh > 0) {
+                const float sc = 176.0f / static_cast<float>(fh);
+                const int dw = static_cast<int>(fw * sc);
+                const int dh = 176;
+                const int dx = 36;
+                const int dy = config_.logical_height() - dh - 34;
+                SDL_Rect dst{dx, dy, dw, dh};
+                SDL_RenderCopy(renderer_, fbody, nullptr, &dst);
+                if (!snapshot.fg_face.face.empty()) {
+                    if (SDL_Texture* fface = textures_->get(path_of(assets_, snapshot.fg_face.face))) {
+                        int ew = 0, eh = 0;
+                        SDL_QueryTexture(fface, nullptr, nullptr, &ew, &eh);
+                        SDL_Rect fdst{dx + static_cast<int>(snapshot.fg_face.face_x * sc),
+                                      dy + static_cast<int>(snapshot.fg_face.face_y * sc),
+                                      static_cast<int>(ew * sc),
+                                      static_cast<int>(eh * sc)};
+                        SDL_RenderCopy(renderer_, fface, nullptr, &fdst);
+                    }
+                }
+            }
+        }
     }
 
     if (!snapshot.speaker.empty()) {

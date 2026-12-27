@@ -73,6 +73,7 @@ struct Options {
     bool root_set = false;
     bool config_set = false;
     bool games_dir_set = false;
+    bool save_dir_set = false;
     bool no_title = false;
 };
 
@@ -102,6 +103,7 @@ Options parse_options(int argc, char** argv) {
             options.games_dir_set = true;
         } else if (arg == "--save-dir" && i + 1 < argc) {
             options.save_dir = argv[++i];
+            options.save_dir_set = true;
         } else if (arg == "--no-title") {
             options.no_title = true;
         } else if (arg == "--width" && i + 1 < argc) {
@@ -265,7 +267,20 @@ int main(int argc, char** argv) {
         artc::GameEntry selected;
         artc::Config config;
         if (direct) {
-            config = artc::Config::load(options.config);
+            std::string cfg_err;
+            auto loaded_cfg = artc::Config::load_safe(options.config, &cfg_err);
+            if (!loaded_cfg) {
+                tlog("[error] " + cfg_err);
+                std::cerr << "[error] " << cfg_err << "\n";
+                TTF_Quit();
+                IMG_Quit();
+                SDL_Quit();
+#ifdef __SWITCH__
+                if (romfs_mounted) romfsExit();
+#endif
+                return 1;
+            }
+            config = std::move(*loaded_cfg);
             selected = artc::GameEntry{config.window_title(), options.root, options.config};
 #ifdef __SWITCH__
             if (debug_log) {
@@ -296,7 +311,19 @@ int main(int argc, char** argv) {
 #endif
                 return 1;
             }
-            const artc::Config first_config = artc::Config::load(games.front().config);
+            std::string first_err;
+            auto first_opt = artc::Config::load_safe(games.front().config, &first_err);
+            if (!first_opt) {
+                tlog("[error] " + first_err);
+                TTF_Quit();
+                IMG_Quit();
+                SDL_Quit();
+#ifdef __SWITCH__
+                if (romfs_mounted) romfsExit();
+#endif
+                return 1;
+            }
+            const artc::Config first_config = std::move(*first_opt);
             const int width = options.width > 0 ? options.width : first_config.logical_width();
             const int height = options.height > 0 ? options.height : first_config.logical_height();
             window = create_window(first_config, width, height, "Artemis NX");
@@ -316,7 +343,20 @@ int main(int argc, char** argv) {
                 }
             }
             selected = games[chosen];
-            config = artc::Config::load(selected.config);
+            std::string sel_err;
+            auto sel_opt = artc::Config::load_safe(selected.config, &sel_err);
+            if (!sel_opt) {
+                tlog("[error] " + sel_err);
+                SDL_DestroyWindow(window);
+                TTF_Quit();
+                IMG_Quit();
+                SDL_Quit();
+#ifdef __SWITCH__
+                if (romfs_mounted) romfsExit();
+#endif
+                return 1;
+            }
+            config = std::move(*sel_opt);
         }
 
         if (!window) {
@@ -353,12 +393,25 @@ int main(int argc, char** argv) {
         artc::AudioPlayer audio(config, assets);
         tlog("AudioPlayer init done");
         artc::InputHandler input;
-        artc::SaveManager saves(options.save_dir);
+        // Isolate saves per game via config.save_id() unless user passed --save-dir,
+        // while keeping backward compatibility if legacy saves already exist in the root.
+        std::filesystem::path active_save_dir = options.save_dir;
+        if (!options.save_dir_set && !config.save_id().empty()) {
+            const auto isolated = options.save_dir / config.save_id();
+            std::error_code ec;
+            const bool has_isolated = std::filesystem::is_directory(isolated, ec);
+            const bool has_legacy = std::filesystem::is_regular_file(options.save_dir / "slot_1.json", ec) ||
+                                    std::filesystem::is_regular_file(options.save_dir / "settings.json", ec);
+            if (has_isolated || !has_legacy) {
+                active_save_dir = isolated;
+            }
+        }
+        artc::SaveManager saves(active_save_dir);
         artc::UserSettings settings =
-            artc::load_settings(options.save_dir / "settings.json");
+            artc::load_settings(active_save_dir / "settings.json");
         artc::Gallery gallery;
         gallery.scan(config, assets);
-        gallery.load(options.save_dir / "gallery.json");
+        gallery.load(active_save_dir / "gallery.json");
         std::vector<artc::GalleryItem> gallery_items;
         auto refresh_gallery = [&] {
             gallery_items = gallery.items();
@@ -385,7 +438,7 @@ int main(int argc, char** argv) {
         if (settings.fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
 #endif
 
-        enum class Screen { Brand, Title, Game, Save, Load, Pause, Settings, Gallery, CGView };
+        enum class Screen { Brand, Title, Game, Save, Load, Pause, Settings, Gallery, CGView, Backlog };
         Screen screen = (options.no_title || !options.screenshot.empty())
                             ? Screen::Game
                             : Screen::Brand;
@@ -395,22 +448,36 @@ int main(int argc, char** argv) {
         Uint32 pending_title_at = 0;
         int pause_cursor = 0;
         int slot_cursor = 0;
+        int save_page = 1;
         int settings_cursor = 0;
         int settings_page = 1;
         int gallery_cursor = 0;
         int gallery_tab = 0;
         int bgm_cursor = 0;
+        int backlog_cursor = 0;
+        int backlog_scroll = 0;
         std::string cg_view_path;
         bool save_mode = false;
         std::string pending_thumbnail;
         std::vector<artc::SaveSlotInfo> slots;
-        std::vector<nlohmann::json> history;
+        struct BacklogRecord {
+            std::string speaker;
+            std::string text;
+            std::optional<artc::AudioCommand> voice;
+            nlohmann::json state;
+        };
+        std::vector<BacklogRecord> backlog;
+        std::vector<artc::BacklogItem> backlog_view;
         std::string last_event_asset;
+        std::string last_bg_path;
+        Uint32 bg_transition_start = 0;
+        int bg_transition_dur = 0;
         bool gallery_dirty = false;
         bool auto_mode = false;
         bool skip_mode = false;
         Uint32 auto_deadline = 0;
-        std::unordered_set<std::string> read_lines;
+        std::unordered_set<std::string> read_lines = saves.load_read_lines();
+        bool read_lines_dirty = false;
         std::optional<artc::AudioCommand> last_voice_cmd;
         Uint32 brand_start = SDL_GetTicks();
         bool brand_voice_played = false;
@@ -453,7 +520,7 @@ int main(int argc, char** argv) {
             settings.bgv_volume = std::max(0.0f, std::min(1.0f, settings.bgv_volume));
             settings.bgm_voice_volume = std::max(0.0f, std::min(1.0f, settings.bgm_voice_volume));
             settings.window_alpha = std::max(0.0f, std::min(1.0f, settings.window_alpha));
-            artc::save_settings(options.save_dir / "settings.json", settings);
+            artc::save_settings(active_save_dir / "settings.json", settings);
             audio.set_volumes(settings.bgm_volume * settings.master_volume,
                               settings.se_volume * settings.master_volume,
                               settings.voice_volume * settings.master_volume);
@@ -472,11 +539,34 @@ int main(int argc, char** argv) {
                                                  : 0);
 #endif
         };
+        auto flush_read_lines = [&] {
+            if (!read_lines_dirty) return;
+            saves.save_read_lines(read_lines);
+            read_lines_dirty = false;
+        };
         auto remember_state = [&] {
-            if (engine.snapshot().text.empty()) return;
-            history.push_back(engine.export_state());
-            constexpr std::size_t kHistoryLimit = 64;
-            if (history.size() > kHistoryLimit) history.erase(history.begin());
+            const auto& snap = engine.snapshot();
+            if (snap.text.empty()) return;
+            BacklogRecord rec;
+            rec.speaker = snap.speaker;
+            rec.text = snap.text;
+            rec.voice = last_voice_cmd;
+            rec.state = engine.export_state();
+            backlog.push_back(std::move(rec));
+            constexpr std::size_t kHistoryLimit = 128;
+            if (backlog.size() > kHistoryLimit) backlog.erase(backlog.begin());
+        };
+        auto open_backlog = [&] {
+            backlog_view.clear();
+            backlog_view.reserve(backlog.size());
+            for (const auto& rec : backlog) {
+                backlog_view.push_back(artc::BacklogItem{
+                    rec.speaker, rec.text, rec.voice.has_value()});
+            }
+            if (backlog_view.empty()) return;
+            backlog_cursor = static_cast<int>(backlog_view.size()) - 1;
+            backlog_scroll = std::max(0, backlog_cursor - 4);
+            screen = Screen::Backlog;
         };
         auto auto_save = [&] {
             // Slot 0 is intentionally invisible in the load grid; it is the
@@ -507,7 +597,9 @@ int main(int argc, char** argv) {
                 return;
             }
             if (!text.empty()) {
-                read_lines.insert(current_line_key());
+                if (read_lines.insert(current_line_key()).second) {
+                    read_lines_dirty = true;
+                }
             }
             if (settings.voice_skip) {
                 audio.play({artc::AudioCommand{artc::AudioKind::VoiceStop}});
@@ -518,13 +610,7 @@ int main(int argc, char** argv) {
             auto_save();
         };
         auto restore_history = [&] {
-            if (history.empty()) return;
-            auto state = std::move(history.back());
-            history.pop_back();
-            std::string error;
-            if (engine.import_state(state, &error)) {
-                audio.play(engine.consume_audio());
-            }
+            open_backlog();
         };
         auto open_settings = [&](Screen back) {
             settings_cursor = 0;
@@ -542,7 +628,7 @@ int main(int argc, char** argv) {
         };
 
         auto refresh_slots = [&] {
-            const auto list = saves.list();
+            const auto list = saves.list_page(save_page);
             slots.assign(list.begin(), list.end());
         };
         auto play_title_bgm = [&] {
@@ -574,8 +660,9 @@ int main(int argc, char** argv) {
             tlog("engine.start done script=" + engine.snapshot().script_name +
                  " bg=" + engine.snapshot().background);
             play_audio();
-            history.clear();
+            backlog.clear();
             last_event_asset.clear();
+            last_bg_path.clear();
             reset_text_reveal();
             auto_mode = false;
             skip_mode = false;
@@ -598,8 +685,9 @@ int main(int argc, char** argv) {
             }
             audio.play({artc::AudioCommand{artc::AudioKind::BgmStop}});
             play_audio();
-            history.clear();
+            backlog.clear();
             last_event_asset = engine.snapshot().background;
+            last_bg_path = engine.snapshot().background;
             reset_text_reveal();
             auto_mode = false;
             skip_mode = false;
@@ -612,13 +700,14 @@ int main(int argc, char** argv) {
         };
         auto capture_for_save = [&] {
             std::error_code ec;
-            std::filesystem::create_directories(options.save_dir, ec);
-            pending_thumbnail = (options.save_dir / ".pending.png").string();
+            std::filesystem::create_directories(active_save_dir, ec);
+            pending_thumbnail = (active_save_dir / ".pending.png").string();
             if (!renderer.save_thumbnail(engine.snapshot(), pending_thumbnail)) {
                 pending_thumbnail.clear();
             }
         };
         auto open_save_menu = [&](Screen back) {
+            flush_read_lines();
             capture_for_save();
             refresh_slots();
             save_mode = true;
@@ -627,6 +716,7 @@ int main(int argc, char** argv) {
             screen = Screen::Save;
         };
         auto open_load_menu = [&](Screen back) {
+            flush_read_lines();
             refresh_slots();
             save_mode = false;
             slot_cursor = 0;
@@ -839,11 +929,14 @@ int main(int argc, char** argv) {
                             brand_stage = 0;
                         } else if (elapsed < 3500) {
                             if (!brand_voice_played) {
-                                artc::AudioCommand voice;
-                                voice.kind = artc::AudioKind::Bgm;
-                                voice.path = "sound/ogg/sysse/vo/sys_aki_brand.ogg";
-                                voice.channel = 5;
-                                audio.play({voice});
+                                if (!config.brand_voice().empty() &&
+                                    assets.exists(config.brand_voice())) {
+                                    artc::AudioCommand voice;
+                                    voice.kind = artc::AudioKind::Bgm;
+                                    voice.path = config.brand_voice();
+                                    voice.channel = 5;
+                                    audio.play({voice});
+                                }
                                 brand_voice_played = true;
                             }
                             renderer.draw_brand(cg + "logo", true);
@@ -1285,10 +1378,49 @@ int main(int argc, char** argv) {
                         continue;
                     }
 
+                    if (screen == Screen::Backlog) {
+                        const int total = static_cast<int>(backlog.size());
+                        if (action == artc::Action::Menu || action == artc::Action::Back) {
+                            screen = Screen::Game;
+                        } else if ((action == artc::Action::Up || action == artc::Action::SelectUp) && total > 0) {
+                            if (backlog_cursor > 0) --backlog_cursor;
+                            if (backlog_cursor < backlog_scroll) backlog_scroll = backlog_cursor;
+                        } else if ((action == artc::Action::Down || action == artc::Action::SelectDown) && total > 0) {
+                            if (backlog_cursor + 1 < total) ++backlog_cursor;
+                            if (backlog_cursor >= backlog_scroll + 5) backlog_scroll = backlog_cursor - 4;
+                        } else if (action == artc::Action::PageLeft && total > 0) {
+                            backlog_cursor = std::max(0, backlog_cursor - 5);
+                            backlog_scroll = std::max(0, backlog_cursor - 4);
+                        } else if (action == artc::Action::PageRight && total > 0) {
+                            backlog_cursor = std::min(total - 1, backlog_cursor + 5);
+                            if (backlog_cursor >= backlog_scroll + 5) backlog_scroll = backlog_cursor - 4;
+                        } else if ((action == artc::Action::Next || action == artc::Action::Confirm) &&
+                                   backlog_cursor >= 0 && backlog_cursor < total) {
+                            if (backlog[backlog_cursor].voice) {
+                                audio.play({*backlog[backlog_cursor].voice});
+                            }
+                        } else if (action == artc::Action::ToggleUi &&
+                                   backlog_cursor >= 0 && backlog_cursor < total) {
+                            std::string err;
+                            if (engine.import_state(backlog[backlog_cursor].state, &err)) {
+                                play_audio();
+                                reset_text_reveal();
+                                screen = Screen::Game;
+                            }
+                        }
+                        continue;
+                    }
+
                     if (screen == Screen::Save || screen == Screen::Load) {
                         if (action == artc::Action::Menu || action == artc::Action::Back ||
                             action == artc::Action::ToggleUi) {
                             screen = menu_return;
+                        } else if (action == artc::Action::PageLeft) {
+                            save_page = (save_page <= 1) ? artc::SaveManager::kPageCount : (save_page - 1);
+                            refresh_slots();
+                        } else if (action == artc::Action::PageRight) {
+                            save_page = (save_page >= artc::SaveManager::kPageCount) ? 1 : (save_page + 1);
+                            refresh_slots();
                         } else if (action == artc::Action::Pointer) {
                             int x = 0;
                             int y = 0;
@@ -1312,11 +1444,24 @@ int main(int argc, char** argv) {
                             }
                         } else if (action == artc::Action::Up ||
                                    action == artc::Action::SelectUp) {
-                            slot_cursor = (slot_cursor + artc::SaveManager::kSlotCount - 1) %
-                                          artc::SaveManager::kSlotCount;
+                            slot_cursor = (slot_cursor + artc::SaveManager::kSlotsPerPage - 1) %
+                                          artc::SaveManager::kSlotsPerPage;
                         } else if (action == artc::Action::Down ||
                                    action == artc::Action::SelectDown) {
-                            slot_cursor = (slot_cursor + 1) % artc::SaveManager::kSlotCount;
+                            slot_cursor = (slot_cursor + 1) % artc::SaveManager::kSlotsPerPage;
+                        } else if (action == artc::Action::Left) {
+                            slot_cursor = (slot_cursor + artc::SaveManager::kSlotsPerPage - 4) %
+                                          artc::SaveManager::kSlotsPerPage;
+                        } else if (action == artc::Action::Right) {
+                            slot_cursor = (slot_cursor + 4) % artc::SaveManager::kSlotsPerPage;
+                        } else if (action == artc::Action::QuickSave ||
+                                   action == artc::Action::Cancel) {
+                            if (!slots.empty() && slots[slot_cursor].exists) {
+                                const int target_slot = slots[slot_cursor].slot;
+                                renderer.textures().evict(saves.thumbnail_path(target_slot));
+                                saves.erase(target_slot);
+                                refresh_slots();
+                            }
                         } else if (action == artc::Action::Next ||
                                    action == artc::Action::Confirm) {
                             if (save_mode) {
@@ -1356,11 +1501,14 @@ int main(int argc, char** argv) {
                     brand_stage = 0;
                 } else if (elapsed < 3500) {
                     if (!brand_voice_played) {
-                        artc::AudioCommand voice;
-                        voice.kind = artc::AudioKind::Bgm;
-                        voice.path = "sound/ogg/sysse/vo/sys_aki_brand.ogg";
-                        voice.channel = 5;
-                        audio.play({voice});
+                        if (!config.brand_voice().empty() &&
+                            assets.exists(config.brand_voice())) {
+                            artc::AudioCommand voice;
+                            voice.kind = artc::AudioKind::Bgm;
+                            voice.path = config.brand_voice();
+                            voice.channel = 5;
+                            audio.play({voice});
+                        }
                         brand_voice_played = true;
                     }
                     renderer.draw_brand(cg + "logo", true);
@@ -1405,12 +1553,29 @@ int main(int argc, char** argv) {
                     }
                 }
                 const std::string& event_asset = engine.snapshot().background;
+                if (event_asset != last_bg_path) {
+                    if (!last_bg_path.empty() && settings.effect &&
+                        engine.snapshot().transition_ms > 0) {
+                        bg_transition_start = SDL_GetTicks();
+                        bg_transition_dur = std::clamp(engine.snapshot().transition_ms, 120, 450);
+                    }
+                    last_bg_path = event_asset;
+                }
+                if (bg_transition_dur > 0) {
+                    const Uint32 t_age = SDL_GetTicks() - bg_transition_start;
+                    if (t_age < static_cast<Uint32>(bg_transition_dur)) {
+                        const float f = 1.0f - static_cast<float>(t_age) / static_cast<float>(bg_transition_dur);
+                        renderer.set_fade(f * 0.65f, false);
+                    } else {
+                        bg_transition_dur = 0;
+                    }
+                }
                 if (event_asset != last_event_asset &&
                     event_asset.find("/ev/") != std::string::npos) {
                     last_event_asset = event_asset;
                     gallery.unlock_for_asset(event_asset);
                     refresh_gallery();
-                    gallery.save(options.save_dir / "gallery.json");
+                    gallery.save(active_save_dir / "gallery.json");
                 }
                 const std::string& text = engine.snapshot().text;
                 if (text != last_revealed_text) {
@@ -1479,13 +1644,20 @@ int main(int argc, char** argv) {
                 renderer.draw_cg_view(cg_view_path);
                 renderer.present();
                 SDL_Delay(16);
+            } else if (screen == Screen::Backlog) {
+                audio.update();
+                renderer.draw_backlog(backlog_view, backlog_scroll, backlog_cursor);
+                renderer.present();
+                SDL_Delay(16);
             } else {
                 audio.update();
-                renderer.draw_save_menu(slots, slot_cursor, save_mode);
+                renderer.draw_save_menu(slots, slot_cursor, save_mode,
+                                        save_page, artc::SaveManager::kPageCount);
                 renderer.present();
                 SDL_Delay(16);
             }
         }
+        flush_read_lines();
         audio.shutdown();
     } catch (const std::exception& e) {
         std::cerr << "[fatal] " << e.what() << "\n";

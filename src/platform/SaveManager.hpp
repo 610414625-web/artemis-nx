@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <unordered_set>
 
 #include <nlohmann/json.hpp>
 
@@ -22,17 +23,23 @@ struct SaveSlotInfo {
 
 class SaveManager {
 public:
-    static constexpr int kSlotCount = 12;
+    static constexpr int kSlotsPerPage = 12;
+    static constexpr int kPageCount = 10;
+    static constexpr int kSlotCount = kSlotsPerPage * kPageCount;
 
     explicit SaveManager(std::filesystem::path directory);
 
     const std::filesystem::path& directory() const { return directory_; }
-    std::array<SaveSlotInfo, kSlotCount> list() const;
+    std::array<SaveSlotInfo, kSlotsPerPage> list_page(int page) const;
+    std::array<SaveSlotInfo, kSlotsPerPage> list() const { return list_page(1); }
 
     std::optional<nlohmann::json> load(int slot) const;
     bool save(int slot, const nlohmann::json& state, const std::string& thumbnail = {});
     bool erase(int slot);
     int latest_slot() const;
+
+    std::unordered_set<std::string> load_read_lines() const;
+    bool save_read_lines(const std::unordered_set<std::string>& lines) const;
 
     std::filesystem::path json_path(int slot) const;
     std::filesystem::path thumbnail_path(int slot) const;

@@ -31,11 +31,24 @@ struct AudioLayout {
     std::string bgm_loop_suffix = "_b";
 };
 
+struct MapRouteDef {
+    std::string var;
+    std::string label;
+    std::vector<int> places;
+    std::vector<std::string> scripts;
+};
+
 class Config {
 public:
     static Config load(const std::filesystem::path& path);
+    static std::optional<Config> load_safe(const std::filesystem::path& path,
+                                           std::string* error = nullptr);
 
     const std::string& window_title() const { return window_title_; }
+    const std::string& save_id() const { return save_id_; }
+    const std::string& brand_voice() const { return brand_voice_; }
+    const std::vector<std::string>& voice_prefixes() const { return voice_prefixes_; }
+    const std::vector<MapRouteDef>& map_routes() const { return map_routes_; }
     int logical_width() const { return logical_width_; }
     int logical_height() const { return logical_height_; }
     const std::string& entry_script() const { return entry_script_; }
@@ -65,6 +78,10 @@ public:
 
 private:
     std::string window_title_;
+    std::string save_id_;
+    std::string brand_voice_;
+    std::vector<std::string> voice_prefixes_;
+    std::vector<MapRouteDef> map_routes_;
     int logical_width_ = 0;
     int logical_height_ = 0;
     std::string entry_script_;

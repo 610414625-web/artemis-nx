@@ -9,11 +9,9 @@ UserSettings load_settings(const std::filesystem::path& path) {
     UserSettings settings;
     std::ifstream input(path, std::ios::binary);
     if (!input) return settings;
-    try {
-        nlohmann::json value;
-        input >> value;
-        if (!value.is_object()) return settings;
-        settings.text_speed = value.value("text_speed", settings.text_speed);
+    nlohmann::json value = nlohmann::json::parse(input, nullptr, false);
+    if (value.is_discarded() || !value.is_object()) return settings;
+    settings.text_speed = value.value("text_speed", settings.text_speed);
         settings.auto_speed = value.value("auto_speed", settings.auto_speed);
         settings.master_volume = value.value("master_volume", settings.master_volume);
         settings.bgm_volume = value.value("bgm_volume", settings.bgm_volume);
@@ -44,14 +42,12 @@ UserSettings load_settings(const std::filesystem::path& path) {
                 }
             }
         }
-        if (value.contains("char_voice_on") && value["char_voice_on"].is_array()) {
-            for (std::size_t i = 0; i < settings.char_voice_on.size() && i < value["char_voice_on"].size(); ++i) {
-                if (value["char_voice_on"][i].is_boolean()) {
-                    settings.char_voice_on[i] = value["char_voice_on"][i].get<bool>();
-                }
+    if (value.contains("char_voice_on") && value["char_voice_on"].is_array()) {
+        for (std::size_t i = 0; i < settings.char_voice_on.size() && i < value["char_voice_on"].size(); ++i) {
+            if (value["char_voice_on"][i].is_boolean()) {
+                settings.char_voice_on[i] = value["char_voice_on"][i].get<bool>();
             }
         }
-    } catch (...) {
     }
     return settings;
 }

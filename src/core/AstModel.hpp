@@ -176,6 +176,14 @@ struct SelectState {
     std::vector<SelectOption> options;
 };
 
+struct FgFaceOverlay {
+    bool active = false;
+    std::string body;
+    std::string face;
+    int face_x = 0;
+    int face_y = 0;
+};
+
 struct GameSnapshot {
     std::string script_name;
     int block_index = 0;
@@ -185,6 +193,7 @@ struct GameSnapshot {
     std::string background;
     std::vector<std::string> cg_layers;
     std::vector<CharacterSprite> active_fgs;
+    FgFaceOverlay fg_face;
     BgmState current_bgm;
     std::string speaker;
     std::string text;
@@ -196,6 +205,7 @@ struct GameSnapshot {
     ColorTone color_tone;
     FlashState flash;
     SelectState select;
+    int transition_ms = 0;
 
     bool scene_ended = false;
     bool staffroll = false;

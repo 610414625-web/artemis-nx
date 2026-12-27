@@ -44,6 +44,12 @@ private:
     std::size_t misses_ = 0;
 };
 
+struct BacklogItem {
+    std::string speaker;
+    std::string text;
+    bool has_voice = false;
+};
+
 class Renderer {
 public:
     Renderer(SDL_Window* window, const Config& config, const AssetManager& assets);
@@ -65,7 +71,9 @@ public:
     void draw_title(const std::vector<std::string>& items, int cursor,
                     bool continue_enabled = true);
     void draw_pause_menu(const std::vector<std::string>& items, int cursor);
-    void draw_save_menu(const std::vector<SaveSlotInfo>& slots, int cursor, bool save_mode);
+    void draw_save_menu(const std::vector<SaveSlotInfo>& slots, int cursor, bool save_mode,
+                        int page = 1, int total_pages = 1);
+    void draw_backlog(const std::vector<BacklogItem>& items, int scroll, int cursor);
     void draw_settings(const UserSettings& settings, int cursor, int page);
     void draw_gallery(const std::vector<GalleryItem>& items, int cursor, int tab = 0,
                       int bgm_cursor = 0,

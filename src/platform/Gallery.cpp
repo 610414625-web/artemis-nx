@@ -78,16 +78,10 @@ void Gallery::unlock_for_asset(const std::string& relative) {
 bool Gallery::load(const std::filesystem::path& file) {
     std::ifstream input(file, std::ios::binary);
     if (!input) return false;
-    try {
-        nlohmann::json data;
-        input >> data;
-        if (data.is_array()) {
-            for (const auto& value : data) {
-                if (value.is_string()) unlocked_.insert(value.get<std::string>());
-            }
-        }
-    } catch (...) {
-        return false;
+    nlohmann::json data = nlohmann::json::parse(input, nullptr, false);
+    if (data.is_discarded() || !data.is_array()) return false;
+    for (const auto& value : data) {
+        if (value.is_string()) unlocked_.insert(value.get<std::string>());
     }
     return true;
 }

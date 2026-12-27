@@ -408,26 +408,40 @@ bool Engine::import_state(const nlohmann::json& state, std::string* error) {
 bool Engine::load_script(const std::string& name) {
     const std::string key = strip_ast(name) + ".ast";
     trace("load_script " + key);
+    auto touch_lru = [&](const std::string& k) {
+        script_lru_.erase(std::remove(script_lru_.begin(), script_lru_.end(), k),
+                          script_lru_.end());
+        script_lru_.push_front(k);
+        // Keep at most 6 parsed scripts in RAM to cap Switch memory usage.
+        constexpr std::size_t kMaxCachedScripts = 6;
+        while (script_lru_.size() > kMaxCachedScripts) {
+            const std::string victim = script_lru_.back();
+            script_lru_.pop_back();
+            if (victim != k) scripts_.erase(victim);
+        }
+    };
     auto cached = scripts_.find(key);
     if (cached != scripts_.end()) {
         script_ = &cached->second;
         script_name_ = key;
+        touch_lru(key);
         return true;
     }
     const std::string relative = config_.script_path(key);
     auto actual = assets_.resolve(relative);
     if (!actual) return false;
-    try {
-        AstScript loaded = loader_.load_ast(assets_.root() / *actual);
-        auto inserted = scripts_.emplace(key, std::move(loaded));
-        script_ = &inserted.first->second;
-        script_name_ = key;
-        trace("loaded " + key + " blocks=" + std::to_string(script_->blocks.size()));
-        return true;
-    } catch (const std::exception& e) {
-        warn("AST load failed: " + key + ": " + e.what());
+    AstScript loaded;
+    std::string load_err;
+    if (!loader_.load_ast_safe(assets_.root() / *actual, loaded, &load_err)) {
+        warn("AST load failed: " + key + ": " + load_err);
         return false;
     }
+    auto inserted = scripts_.emplace(key, std::move(loaded));
+    script_ = &inserted.first->second;
+    script_name_ = key;
+    touch_lru(key);
+    trace("loaded " + key + " blocks=" + std::to_string(script_->blocks.size()));
+    return true;
 }
 
 void Engine::goto_script(const std::string& name, int block, int command) {
@@ -507,6 +521,8 @@ bool Engine::execute_command(const Command& command) {
         cmd_bg(command);
     } else if (name == "fg") {
         cmd_fg(command);
+    } else if (name == "fgf") {
+        cmd_fgf(command);
     } else if (name == "cgdel") {
         cmd_cgdel(command);
     } else if (name == "fgact") {
@@ -531,6 +547,13 @@ bool Engine::execute_command(const Command& command) {
         cmd_eval(command);
     } else if (name == "select") {
         begin_select(command);
+    } else if (name == "selback") {
+        if (!select_back_stack_.empty()) {
+            auto prev = std::move(select_back_stack_.back());
+            select_back_stack_.pop_back();
+            import_state(prev);
+            jumped_ = true;
+        }
     } else if (name == "colortone") {
         cmd_colortone(command);
     } else if (name == "flash") {
@@ -544,10 +567,13 @@ bool Engine::execute_command(const Command& command) {
     } else if (name == "gotitle" || name == "タイトル") {
         snapshot_.title_requested = true;
         reset_to_entry();
-    } else if (name == "extrans" || name == "ex" || name == "ntclear" ||
+    } else if (name == "extrans") {
+        const int t = command.integer("time", 300);
+        if (t > 0) snapshot_.transition_ms = std::min(t, 600);
+    } else if (name == "ex" || name == "ntclear" ||
                name == "cacheclear" || name == "quake" || name == "wait" ||
-               name == "trace" || name == "debug") {
-        // Presentation/engine-only tags tolerated by the MVP core.
+               name == "trace" || name == "debug" || name == "movie") {
+        // Presentation/engine-only tags tolerated by the core.
     } else {
         warn("unknown command ignored: " + name);
     }
@@ -588,6 +614,7 @@ void Engine::cmd_bg(const Command& command) {
         // Event CGs and full black/white scene wipes clear standing sprites & overlays.
         active_fgs_.clear();
         cg_layers_.clear();
+        snapshot_.fg_face = {};
     }
     if (prefix == ":ani/") {
         // Animation overlays (e.g. speedlines like :ani/line1) must never replace the main background.
@@ -597,8 +624,44 @@ void Engine::cmd_bg(const Command& command) {
         const int id = command.integer("id", command.integer("lv", 0));
         cg_layers_[std::to_string(id)] = *path;
     } else {
+        if (snapshot_.background != *path) {
+            const int t = command.integer("time", 280);
+            if (t > 0) snapshot_.transition_ms = std::min(t, 600);
+        }
         snapshot_.background = *path;
     }
+}
+
+void Engine::cmd_fgf(const Command& command) {
+    const int mode = command.integer("mode", 3);
+    if (mode <= 0) {
+        snapshot_.fg_face = {};
+        return;
+    }
+    const std::string file = command.str("file");
+    if (file.empty()) {
+        snapshot_.fg_face = {};
+        return;
+    }
+    const std::string path_prefix = command.str("path", ":fg/");
+    auto body = resolve_magic_file(path_prefix, file, config_.image_ext());
+    if (!body) return;
+    FgFaceOverlay ov;
+    ov.active = true;
+    ov.body = *body;
+    const std::string face = command.str("face");
+    if (!face.empty()) {
+        auto fpath = resolve_magic_file(path_prefix, face, config_.image_ext());
+        if (fpath) {
+            ov.face = *fpath;
+            const auto pos = config_.fg_position(command.str("head"), face);
+            if (pos) {
+                ov.face_x = pos->x;
+                ov.face_y = pos->y;
+            }
+        }
+    }
+    snapshot_.fg_face = std::move(ov);
 }
 
 void Engine::cmd_cgdel(const Command& command) {
@@ -606,6 +669,7 @@ void Engine::cmd_cgdel(const Command& command) {
     if (id == -1) {
         active_fgs_.clear();
         cg_layers_.clear();
+        snapshot_.fg_face = {};
         return;
     }
     cg_layers_.erase(std::to_string(id));
@@ -827,39 +891,60 @@ bool Engine::begin_select(const Command& command) {
     const Command& first = block.commands[index];
     if (first.name != "select") return false;
 
-    // Raspberry Cube map selection: {"select", mode="ex", func="map"}
+    // Map selection: {"select", mode="ex", func="map"}
     if (first.str("mode") == "ex" && first.str("func") == "map") {
-        struct MapCharDef {
-            const char* var;
-            const char* label;
-            int places[3];
-            const char* scripts[3];
-        };
-        static const MapCharDef defs[4] = {
-            {"ruri", "\xE7\x91\xA0\xE8\x8E\x89", {1, 1, 5},
-             {"\xE7\x91\xA0\xE8\x8E\x89-01", "\xE7\x91\xA0\xE8\x8E\x89-02", "\xE7\x91\xA0\xE8\x8E\x89-04"}},
-            {"miko", "\xE7\xBE\x8E\xE7\x90\xB4", {2, 6, 2},
-             {"\xE7\xBE\x8E\xE7\x90\xB4-01", "\xE7\xBE\x8E\xE7\x90\xB4-02", "\xE7\xBE\x8E\xE7\x90\xB4-04"}},
-            {"yuu_", "\xE6\x82\xA0", {4, 7, 3},
-             {"\xE6\x82\xA0-01", "\xE6\x82\xA0-02", "\xE6\x82\xA0-04"}},
-            {"mina", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8", {8, 8, 8},
-             {"\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-01", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-02", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-04"}},
-        };
-        for (int ci = 0; ci < 4; ++ci) {
-            int cur = 0;
-            auto it = local_vars_.find(defs[ci].var);
-            if (it != local_vars_.end() && it->second.is_number()) {
-                cur = it->second.get<int>();
+        if (select_back_stack_.size() >= 16) select_back_stack_.erase(select_back_stack_.begin());
+        select_back_stack_.push_back(export_state());
+        if (!config_.map_routes().empty()) {
+            const auto& routes = config_.map_routes();
+            for (std::size_t ci = 0; ci < routes.size(); ++ci) {
+                const auto& r = routes[ci];
+                int cur = 0;
+                auto it = local_vars_.find(r.var);
+                if (it != local_vars_.end() && it->second.is_number()) cur = it->second.get<int>();
+                if (cur < 0 || cur >= static_cast<int>(r.scripts.size())) continue;
+                SelectOption opt;
+                opt.text = r.label;
+                opt.file = r.scripts[cur];
+                opt.map_place = cur < static_cast<int>(r.places.size()) ? r.places[cur] : static_cast<int>(ci + 1);
+                opt.map_char = static_cast<int>(ci);
+                opt.map_var = r.var;
+                opt.map_next_count = (cur + 1 >= static_cast<int>(r.scripts.size())) ? -1 : (cur + 1);
+                options.push_back(std::move(opt));
             }
-            if (cur < 0 || cur >= 3) continue;
-            SelectOption opt;
-            opt.text = defs[ci].label;
-            opt.file = defs[ci].scripts[cur];
-            opt.map_place = defs[ci].places[cur];
-            opt.map_char = ci;
-            opt.map_var = defs[ci].var;
-            opt.map_next_count = (cur + 1 >= 3) ? -1 : (cur + 1);
-            options.push_back(std::move(opt));
+        } else {
+            struct MapCharDef {
+                const char* var;
+                const char* label;
+                int places[3];
+                const char* scripts[3];
+            };
+            static const MapCharDef defs[4] = {
+                {"ruri", "\xE7\x91\xA0\xE8\x8E\x89", {1, 1, 5},
+                 {"\xE7\x91\xA0\xE8\x8E\x89-01", "\xE7\x91\xA0\xE8\x8E\x89-02", "\xE7\x91\xA0\xE8\x8E\x89-04"}},
+                {"miko", "\xE7\xBE\x8E\xE7\x90\xB4", {2, 6, 2},
+                 {"\xE7\xBE\x8E\xE7\x90\xB4-01", "\xE7\xBE\x8E\xE7\x90\xB4-02", "\xE7\xBE\x8E\xE7\x90\xB4-04"}},
+                {"yuu_", "\xE6\x82\xA0", {4, 7, 3},
+                 {"\xE6\x82\xA0-01", "\xE6\x82\xA0-02", "\xE6\x82\xA0-04"}},
+                {"mina", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8", {8, 8, 8},
+                 {"\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-01", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-02", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-04"}},
+            };
+            for (int ci = 0; ci < 4; ++ci) {
+                int cur = 0;
+                auto it = local_vars_.find(defs[ci].var);
+                if (it != local_vars_.end() && it->second.is_number()) {
+                    cur = it->second.get<int>();
+                }
+                if (cur < 0 || cur >= 3) continue;
+                SelectOption opt;
+                opt.text = defs[ci].label;
+                opt.file = defs[ci].scripts[cur];
+                opt.map_place = defs[ci].places[cur];
+                opt.map_char = ci;
+                opt.map_var = defs[ci].var;
+                opt.map_next_count = (cur + 1 >= 3) ? -1 : (cur + 1);
+                options.push_back(std::move(opt));
+            }
         }
         if (options.empty()) return false;
         command_index_ = index + 1;

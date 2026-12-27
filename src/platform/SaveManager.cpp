@@ -29,12 +29,12 @@ std::string now_string() {
 bool read_json(const std::filesystem::path& path, nlohmann::json& value) {
     std::ifstream input(path, std::ios::binary);
     if (!input) return false;
-    try {
-        input >> value;
-        return true;
-    } catch (...) {
-        return false;
-    }
+    // Use non-throwing nlohmann::json::parse(..., allow_exceptions=false)
+    // to stay safe under devkitA64 GCC 16 + Ryujinx.
+    nlohmann::json parsed = nlohmann::json::parse(input, nullptr, false);
+    if (parsed.is_discarded()) return false;
+    value = std::move(parsed);
+    return true;
 }
 
 }  // namespace
@@ -59,10 +59,13 @@ std::filesystem::path SaveManager::thumbnail_path(int slot) const {
     return directory_ / ("slot_" + std::to_string(slot) + ".png");
 }
 
-std::array<SaveSlotInfo, SaveManager::kSlotCount> SaveManager::list() const {
-    std::array<SaveSlotInfo, kSlotCount> result{};
-    for (int slot = 1; slot <= kSlotCount; ++slot) {
-        SaveSlotInfo& info = result[slot - 1];
+std::array<SaveSlotInfo, SaveManager::kSlotsPerPage> SaveManager::list_page(int page) const {
+    const int p = page < 1 ? 1 : (page > kPageCount ? kPageCount : page);
+    const int base_slot = (p - 1) * kSlotsPerPage;
+    std::array<SaveSlotInfo, kSlotsPerPage> result{};
+    for (int i = 0; i < kSlotsPerPage; ++i) {
+        const int slot = base_slot + i + 1;
+        SaveSlotInfo& info = result[i];
         info.slot = slot;
         nlohmann::json root;
         if (!read_json(json_path(slot), root)) continue;
@@ -78,6 +81,28 @@ std::array<SaveSlotInfo, SaveManager::kSlotCount> SaveManager::list() const {
         if (info.title.empty()) info.title = info.script;
     }
     return result;
+}
+
+std::unordered_set<std::string> SaveManager::load_read_lines() const {
+    std::unordered_set<std::string> lines;
+    nlohmann::json root;
+    if (!read_json(directory_ / "read.json", root) || !root.is_array()) return lines;
+    lines.reserve(root.size());
+    for (const auto& item : root) {
+        if (item.is_string()) lines.insert(item.get<std::string>());
+    }
+    return lines;
+}
+
+bool SaveManager::save_read_lines(const std::unordered_set<std::string>& lines) const {
+    std::error_code ec;
+    std::filesystem::create_directories(directory_, ec);
+    nlohmann::json root = nlohmann::json::array();
+    for (const auto& key : lines) root.push_back(key);
+    std::ofstream output(directory_ / "read.json", std::ios::binary | std::ios::trunc);
+    if (!output) return false;
+    output << root.dump() << "\n";
+    return output.good();
 }
 
 std::optional<nlohmann::json> SaveManager::load(int slot) const {
