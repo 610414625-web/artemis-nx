@@ -70,6 +70,10 @@ std::array<SaveSlotInfo, SaveManager::kSlotCount> SaveManager::list() const {
         info.title = root.value("title", "");
         info.saved_at = root.value("saved_at", "");
         info.script = root.value("script", "");
+        if (root.contains("state") && root["state"].is_object()) {
+            info.speaker = root["state"].value("speaker", "");
+            info.text = root["state"].value("text", "");
+        }
         info.thumbnail = thumbnail_path(slot).string();
         if (info.title.empty()) info.title = info.script;
     }

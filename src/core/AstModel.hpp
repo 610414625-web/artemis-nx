@@ -163,10 +163,15 @@ struct SelectOption {
     std::string text;
     std::string file;
     std::string label;
+    int map_place = 0;       // 1..8 when is_map
+    int map_char = -1;       // 0:ruri, 1:miko, 2:yuu_, 3:mina
+    std::string map_var;     // local var name: ruri / miko / yuu_ / mina
+    int map_next_count = 0;
 };
 
 struct SelectState {
     bool active = false;
+    bool is_map = false;
     int cursor = 0;
     std::vector<SelectOption> options;
 };

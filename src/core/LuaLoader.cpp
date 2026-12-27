@@ -295,11 +295,10 @@ AstScript parse_ast(const std::string& path, const nlohmann::json& root) {
     } else if (text_table.is_object()) {
         for (auto it = text_table.begin(); it != text_table.end(); ++it) {
             if (it.key() == "__array") continue;
-            try {
-                const int index = std::stoi(it.key());
-                script.texts[index] = parse_text_unit(it.value());
-            } catch (...) {
-                // named text entries are not used by this game
+            char* end = nullptr;
+            const long index = std::strtol(it.key().c_str(), &end, 10);
+            if (end && *end == '\0' && end != it.key().c_str()) {
+                script.texts[static_cast<int>(index)] = parse_text_unit(it.value());
             }
         }
         if (text_table.contains("__array") && text_table["__array"].is_array()) {

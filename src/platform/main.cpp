@@ -6,6 +6,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <SDL.h>
@@ -274,17 +275,33 @@ int main(int argc, char** argv) {
 #endif
         } else {
             games = artc::scan_games(options.games_dir);
+            tlog("scan_games count=" + std::to_string(games.size()));
             if (games.empty()) {
-                throw std::runtime_error(
+                const std::string msg =
                     "no games found in " + options.games_dir.string() +
-                    " (each game needs runner_config.json)");
+                    " (each game needs runner_config.json)";
+                std::cerr << "[error] " << msg << "\n";
+                tlog("[error] " + msg);
+#ifdef __SWITCH__
+                if (debug_log) {
+                    debug_log << "[error] " << msg << "\n";
+                    debug_log.flush();
+                }
+#endif
+                TTF_Quit();
+                IMG_Quit();
+                SDL_Quit();
+#ifdef __SWITCH__
+                if (romfs_mounted) romfsExit();
+#endif
+                return 1;
             }
             const artc::Config first_config = artc::Config::load(games.front().config);
             const int width = options.width > 0 ? options.width : first_config.logical_width();
             const int height = options.height > 0 ? options.height : first_config.logical_height();
             window = create_window(first_config, width, height, "Artemis NX");
             int chosen = 0;
-            if (options.screenshot.empty()) {
+            if (options.screenshot.empty() && games.size() > 1) {
                 chosen = run_selector(window, games, first_config);
                 if (chosen < 0) {
                     SDL_DestroyWindow(window);
@@ -314,12 +331,14 @@ int main(int argc, char** argv) {
                               options.height > 0 ? options.height : config.logical_height());
         }
 
+        tlog("AssetManager init begin: " + selected.root.string());
         artc::AssetManager assets(config, selected.root, [&](const std::string& message) {
             std::cerr << "[asset] " << message << "\n";
 #ifdef __SWITCH__
             if (debug_log) debug_log << "[asset] " << message << "\n";
 #endif
         });
+        tlog("AssetManager init done");
 #ifdef __SWITCH__
         if (debug_log) {
             debug_log << "assets indexed direction=" << direct << "\n";
@@ -328,8 +347,11 @@ int main(int argc, char** argv) {
 #endif
         artc::LuaLoader loader;
         artc::Engine engine(config, assets, loader);
+        tlog("Renderer init begin");
         artc::Renderer renderer(window, config, assets);
+        tlog("Renderer init done");
         artc::AudioPlayer audio(config, assets);
+        tlog("AudioPlayer init done");
         artc::InputHandler input;
         artc::SaveManager saves(options.save_dir);
         artc::UserSettings settings =
@@ -355,6 +377,8 @@ int main(int argc, char** argv) {
         audio.set_volumes(settings.bgm_volume * settings.master_volume,
                           settings.se_volume * settings.master_volume,
                           settings.voice_volume * settings.master_volume);
+        audio.set_bgm_voice_duck(settings.bgm_voice_fade, settings.bgm_voice_volume);
+        audio.set_char_voice(settings.char_voice_volume, settings.char_voice_on);
         renderer.set_user_preferences(settings.effect,
                                       static_cast<Uint8>(settings.window_alpha * 255.0f));
 #ifndef __SWITCH__
@@ -384,7 +408,10 @@ int main(int argc, char** argv) {
         std::string last_event_asset;
         bool gallery_dirty = false;
         bool auto_mode = false;
+        bool skip_mode = false;
         Uint32 auto_deadline = 0;
+        std::unordered_set<std::string> read_lines;
+        std::optional<artc::AudioCommand> last_voice_cmd;
         Uint32 brand_start = SDL_GetTicks();
         bool brand_voice_played = false;
         int brand_stage = -1;
@@ -392,6 +419,7 @@ int main(int argc, char** argv) {
         Uint32 screen_changed_ms = SDL_GetTicks();
         std::string last_revealed_text;
         std::size_t reveal_chars = 0;
+        float reveal_accum = 0.0f;
         Uint32 reveal_tick = SDL_GetTicks();
         auto utf8_length = [](const std::string& text) {
             std::size_t count = 0;
@@ -409,23 +437,28 @@ int main(int argc, char** argv) {
         auto reset_text_reveal = [&] {
             last_revealed_text.clear();
             reveal_chars = 0;
+            reveal_accum = 0.0f;
             reveal_tick = SDL_GetTicks();
             renderer.set_text_reveal(static_cast<std::size_t>(-1));
         };
 
         auto save_current_settings = [&] {
-            settings.text_speed = std::max(0.5f, std::min(3.0f, settings.text_speed));
-            settings.auto_speed = std::max(0.5f, std::min(3.0f, settings.auto_speed));
+            settings.text_speed = std::max(0.2f, std::min(3.0f, settings.text_speed));
+            settings.auto_speed = std::max(0.2f, std::min(3.0f, settings.auto_speed));
             settings.master_volume = std::max(0.0f, std::min(1.0f, settings.master_volume));
             settings.bgm_volume = std::max(0.0f, std::min(1.0f, settings.bgm_volume));
             settings.se_volume = std::max(0.0f, std::min(1.0f, settings.se_volume));
             settings.voice_volume = std::max(0.0f, std::min(1.0f, settings.voice_volume));
             settings.sysse_volume = std::max(0.0f, std::min(1.0f, settings.sysse_volume));
+            settings.bgv_volume = std::max(0.0f, std::min(1.0f, settings.bgv_volume));
+            settings.bgm_voice_volume = std::max(0.0f, std::min(1.0f, settings.bgm_voice_volume));
             settings.window_alpha = std::max(0.0f, std::min(1.0f, settings.window_alpha));
             artc::save_settings(options.save_dir / "settings.json", settings);
             audio.set_volumes(settings.bgm_volume * settings.master_volume,
                               settings.se_volume * settings.master_volume,
                               settings.voice_volume * settings.master_volume);
+            audio.set_bgm_voice_duck(settings.bgm_voice_fade, settings.bgm_voice_volume);
+            audio.set_char_voice(settings.char_voice_volume, settings.char_voice_on);
             renderer.set_user_preferences(settings.effect,
                                           static_cast<Uint8>(settings.window_alpha * 255.0f));
 #ifdef __SWITCH__
@@ -450,17 +483,38 @@ int main(int argc, char** argv) {
             // rolling resume point used by CONTINUE and AUTOLOAD.
             saves.save(0, engine.export_state());
         };
-        auto advance_text = [&] {
+        auto current_line_key = [&]() -> std::string {
+            const auto& snap = engine.snapshot();
+            return snap.script_name + ":" + std::to_string(snap.block_index) + ":" +
+                   std::to_string(snap.command_index);
+        };
+        auto play_audio = [&] {
+            auto cmds = engine.consume_audio();
+            for (const auto& c : cmds) {
+                if (c.kind == artc::AudioKind::Voice && !c.path.empty()) {
+                    last_voice_cmd = c;
+                }
+            }
+            audio.play(cmds);
+        };
+        auto advance_text = [&](bool force_step = false) {
             const std::string& text = engine.snapshot().text;
             const std::size_t total = utf8_length(text);
-            if (!text.empty() && reveal_chars < total) {
+            if (!force_step && !text.empty() && reveal_chars < total) {
                 reveal_chars = total;
+                reveal_accum = static_cast<float>(total);
                 renderer.set_text_reveal(reveal_chars);
                 return;
             }
+            if (!text.empty()) {
+                read_lines.insert(current_line_key());
+            }
+            if (settings.voice_skip) {
+                audio.play({artc::AudioCommand{artc::AudioKind::VoiceStop}});
+            }
             remember_state();
             engine.step(artc::Action::Next);
-            audio.play(engine.consume_audio());
+            play_audio();
             auto_save();
         };
         auto restore_history = [&] {
@@ -491,9 +545,6 @@ int main(int argc, char** argv) {
             const auto list = saves.list();
             slots.assign(list.begin(), list.end());
         };
-        auto play_audio = [&] {
-            audio.play(engine.consume_audio());
-        };
         auto play_title_bgm = [&] {
             const artc::BgmEntry* entry = config.bgm("bgm01");
             if (!entry) return;
@@ -505,18 +556,37 @@ int main(int argc, char** argv) {
             command.loop = true;
             audio.play({command});
         };
+        bool fade_is_white = false;
         auto start_new_game = [&] {
+            tlog("start_new_game begin");
             audio.play({artc::AudioCommand{artc::AudioKind::BgmStop}});
+            // Original-style white fade-out from title before heavy script load
+            if (screen == Screen::Title) {
+                for (int step = 1; step <= 12; ++step) {
+                    renderer.draw_title(std::vector<std::string>(6), title_cursor,
+                                        saves.latest_slot() >= 0);
+                    renderer.set_fade(static_cast<float>(step) / 12.0f, true);
+                    renderer.present();
+                    SDL_Delay(22);
+                }
+            }
             engine.start();
+            tlog("engine.start done script=" + engine.snapshot().script_name +
+                 " bg=" + engine.snapshot().background);
             play_audio();
             history.clear();
             last_event_asset.clear();
             reset_text_reveal();
             auto_mode = false;
+            skip_mode = false;
             auto_deadline = 0;
+            last_voice_cmd.reset();
             screen = Screen::Game;
+            previous_screen = Screen::Game;
             screen_changed_ms = SDL_GetTicks();
-            renderer.set_fade(1.0f);
+            fade_is_white = true;
+            renderer.set_fade(1.0f, true);
+            tlog("start_new_game done");
         };
         auto load_slot = [&](int slot) -> bool {
             auto state = saves.load(slot);
@@ -532,7 +602,9 @@ int main(int argc, char** argv) {
             last_event_asset = engine.snapshot().background;
             reset_text_reveal();
             auto_mode = false;
+            skip_mode = false;
             auto_deadline = 0;
+            last_voice_cmd.reset();
             screen = Screen::Game;
             screen_changed_ms = SDL_GetTicks();
             renderer.set_fade(1.0f);
@@ -542,7 +614,9 @@ int main(int argc, char** argv) {
             std::error_code ec;
             std::filesystem::create_directories(options.save_dir, ec);
             pending_thumbnail = (options.save_dir / ".pending.png").string();
-            if (!renderer.save_png(pending_thumbnail)) pending_thumbnail.clear();
+            if (!renderer.save_thumbnail(engine.snapshot(), pending_thumbnail)) {
+                pending_thumbnail.clear();
+            }
         };
         auto open_save_menu = [&](Screen back) {
             capture_for_save();
@@ -565,11 +639,19 @@ int main(int argc, char** argv) {
             const auto state = engine.export_state();
             std::string thumbnail;
             if (!pending_thumbnail.empty()) {
-                std::error_code ec;
                 const auto target = saves.thumbnail_path(slot);
-                std::filesystem::copy_file(pending_thumbnail, target,
-                                           std::filesystem::copy_options::overwrite_existing, ec);
-                if (!ec) thumbnail = target.string();
+                // Switch libstdc++ std::filesystem::copy_file can leave 0-byte
+                // files on FAT32 sdmc:; copy explicitly with binary streams.
+                std::ifstream in(pending_thumbnail, std::ios::binary);
+                std::ofstream out(target, std::ios::binary | std::ios::trunc);
+                if (in && out) {
+                    out << in.rdbuf();
+                    out.flush();
+                    if (out.good()) {
+                        thumbnail = target.string();
+                        renderer.textures().evict(target);
+                    }
+                }
             }
             if (saves.save(slot, state, thumbnail)) {
                 refresh_slots();
@@ -583,40 +665,93 @@ int main(int argc, char** argv) {
         auto pointer_logical = [&](int& x, int& y) {
             return renderer.window_to_logical(input.pointer_x(), input.pointer_y(), x, y);
         };
-        auto title_button_at = [&](int x, int y) {
-            static const int boxes[][4] = {
+        const bool sheet_title = assets.exists(config.resolve_magic(":ui/") + "title/btn.png");
+        auto title_button_box = [&](int index, int& bx, int& by, int& bw, int& bh) {
+            static const int legacy_boxes[][4] = {
                 {736, 329, 150, 48}, {736, 393, 207, 48}, {736, 456, 137, 49},
                 {736, 520, 168, 48}, {736, 583, 177, 48}, {687, 647, 302, 94},
             };
+            static const int sheet_boxes[][4] = {
+                {108, 653, 112, 40}, {301, 653, 160, 40}, {541, 653, 128, 40},
+                {716, 653, 128, 40}, {862, 653, 128, 40}, {1049, 653, 128, 40},
+            };
+            const auto& box = sheet_title ? sheet_boxes[index] : legacy_boxes[index];
+            bx = box[0];
+            by = box[1];
+            bw = box[2];
+            bh = box[3];
+        };
+        auto title_button_at = [&](int x, int y) {
             for (int i = 0; i < 6; ++i) {
-                if (x >= boxes[i][0] && y >= boxes[i][1] &&
-                    x < boxes[i][0] + boxes[i][2] && y < boxes[i][1] + boxes[i][3]) {
+                int bx = 0, by = 0, bw = 0, bh = 0;
+                title_button_box(i, bx, by, bw, bh);
+                if (x >= bx && y >= by && x < bx + bw && y < by + bh) {
                     return i;
                 }
             }
             return -1;
         };
+        int dock_cursor = -1;
         auto message_button_at = [&](int x, int y) {
-            static const char* names[] = {
-                "save", "load", "qsave", "qload", "auto", "voice", "skip", "config", "backlog", "close",
-            };
-            static const int boxes[][4] = {
-                {413, 743, 38, 17}, {477, 744, 40, 15}, {543, 743, 54, 17},
-                {622, 744, 56, 15}, {745, 743, 13, 17}, {785, 742, 21, 19},
-                {833, 743, 16, 17}, {876, 742, 17, 19}, {920, 743, 15, 17},
+            // Order (0..9): 0:voice, 1:auto, 2:skip, 3:qsave, 4:qload, 5:save, 6:load, 7:backlog, 8:config, 9:close
+            static const int legacy_boxes[][4] = {
+                {785, 742, 21, 19}, {745, 743, 13, 17}, {833, 743, 16, 17},
+                {543, 743, 54, 17}, {622, 744, 56, 15}, {413, 743, 38, 17},
+                {477, 744, 40, 15}, {920, 743, 15, 17}, {876, 742, 17, 19},
                 {962, 743, 15, 17},
             };
+            static const int sheet_boxes[][4] = {
+                {533, 673, 96, 48},  {638, 673, 96, 48}, {745, 673, 64, 48},
+                {819, 673, 64, 48},  {894, 673, 64, 48}, {962, 673, 62, 48},
+                {1021, 673, 62, 48}, {1089, 673, 72, 48},{1177, 673, 72, 48},
+                {1216, 539, 64, 64},
+            };
+            const auto& boxes = sheet_title ? sheet_boxes : legacy_boxes;
             for (int i = 0; i < 10; ++i) {
                 if (x >= boxes[i][0] && y >= boxes[i][1] &&
                     x < boxes[i][0] + boxes[i][2] && y < boxes[i][1] + boxes[i][3]) {
-                    (void)names;
                     return i;
                 }
             }
             return -1;
         };
+        auto activate_message_button = [&](int idx) {
+            dock_cursor = -1;
+            renderer.set_dock_cursor(-1);
+            if (idx == 0) {
+                if (last_voice_cmd) audio.play({*last_voice_cmd});
+            } else if (idx == 1) {
+                auto_mode = !auto_mode;
+                if (auto_mode) skip_mode = false;
+                auto_deadline = 0;
+            } else if (idx == 2) {
+                skip_mode = !skip_mode;
+                if (skip_mode) auto_mode = false;
+            } else if (idx == 3 || idx == 5) {
+                skip_mode = false;
+                auto_mode = false;
+                open_save_menu(Screen::Game);
+            } else if (idx == 4 || idx == 6) {
+                skip_mode = false;
+                auto_mode = false;
+                open_load_menu(Screen::Game);
+            } else if (idx == 7) {
+                skip_mode = false;
+                auto_mode = false;
+                restore_history();
+            } else if (idx == 8) {
+                skip_mode = false;
+                auto_mode = false;
+                open_settings(Screen::Game);
+            } else if (idx == 9) {
+                skip_mode = false;
+                auto_mode = false;
+                engine.step(artc::Action::ToggleUi);
+            }
+        };
         bool running = true;
         auto title_activate = [&](int index) {
+            tlog("title_activate index=" + std::to_string(index));
             if (index == 0) {
                 start_new_game();
             } else if (index == 1) {
@@ -744,23 +879,21 @@ int main(int argc, char** argv) {
                             if (pointer_logical(x, y)) {
                                 const int hit = title_button_at(x, y);
                                 if (hit >= 0) {
-                                    static const int boxes[][4] = {
-                                        {736, 329, 150, 48}, {736, 393, 207, 48},
-                                        {736, 456, 137, 49}, {736, 520, 168, 48},
-                                        {736, 583, 177, 48}, {687, 647, 302, 94},
-                                    };
-                                    renderer.begin_press(boxes[hit][0], boxes[hit][1],
-                                                         boxes[hit][2], boxes[hit][3]);
+                                    int bx = 0, by = 0, bw = 0, bh = 0;
+                                    title_button_box(hit, bx, by, bw, bh);
+                                    renderer.begin_press(bx, by, bw, bh);
                                     title_cursor = hit;
                                     pending_title_action = hit;
                                     pending_title_at = SDL_GetTicks() + 140;
                                 }
                             }
                         } else if (action == artc::Action::Up ||
-                                   action == artc::Action::SelectUp) {
+                                   action == artc::Action::SelectUp ||
+                                   action == artc::Action::Left) {
                             title_cursor = (title_cursor + 5) % 6;
                         } else if (action == artc::Action::Down ||
-                                   action == artc::Action::SelectDown) {
+                                   action == artc::Action::SelectDown ||
+                                   action == artc::Action::Right) {
                             title_cursor = (title_cursor + 1) % 6;
                         } else if (action == artc::Action::Next ||
                                    action == artc::Action::Confirm) {
@@ -770,49 +903,72 @@ int main(int argc, char** argv) {
                     }
 
                     if (screen == Screen::Game) {
+                        const bool in_select = engine.snapshot().select.active;
                         if (action == artc::Action::Menu) {
+                            dock_cursor = -1;
+                            renderer.set_dock_cursor(-1);
                             pause_cursor = 0;
                             screen = Screen::Pause;
                         } else if (action == artc::Action::QuickSave) {
+                            dock_cursor = -1;
+                            renderer.set_dock_cursor(-1);
                             open_save_menu(Screen::Game);
                         } else if (action == artc::Action::QuickLoad) {
+                            dock_cursor = -1;
+                            renderer.set_dock_cursor(-1);
                             open_load_menu(Screen::Game);
+                        } else if (!in_select && dock_cursor >= 0 &&
+                                   (action == artc::Action::ToggleUi ||
+                                    action == artc::Action::Back ||
+                                    action == artc::Action::SelectUp ||
+                                    action == artc::Action::Up)) {
+                            // Press B (or Up) while focused on dock buttons to cancel focus.
+                            dock_cursor = -1;
+                            renderer.set_dock_cursor(-1);
+                        } else if (!in_select && engine.snapshot().textbox_visible &&
+                                   (action == artc::Action::SelectDown ||
+                                    action == artc::Action::Down ||
+                                    action == artc::Action::Left ||
+                                    action == artc::Action::Right)) {
+                            if (dock_cursor < 0) {
+                                dock_cursor = (action == artc::Action::Left) ? 8 : 0;
+                            } else if (action == artc::Action::Left) {
+                                dock_cursor = (dock_cursor + 8) % 9;
+                            } else if (action == artc::Action::Right) {
+                                dock_cursor = (dock_cursor + 1) % 9;
+                            }
+                            renderer.set_dock_cursor(dock_cursor);
+                        } else if (!in_select && dock_cursor >= 0 &&
+                                   (action == artc::Action::Confirm ||
+                                    action == artc::Action::Next)) {
+                            activate_message_button(dock_cursor);
                         } else if (action == artc::Action::Back) {
                             restore_history();
                         } else if (action == artc::Action::Pointer) {
                             int px = 0;
                             int py = 0;
                             const int hit = pointer_logical(px, py) ? message_button_at(px, py) : -1;
-                            if (hit == 0) {
-                                open_save_menu(Screen::Game);
-                            } else if (hit == 1) {
-                                open_load_menu(Screen::Game);
-                            } else if (hit == 2) {
-                                open_save_menu(Screen::Game);
-                            } else if (hit == 3) {
-                                open_load_menu(Screen::Game);
-                            } else if (hit == 7) {
-                                open_settings(Screen::Game);
-                            } else if (hit == 9) {
-                                engine.step(artc::Action::ToggleUi);
-                            } else if (hit == 8) {
-                                restore_history();
-                            } else if (hit == 4) {
-                                auto_mode = !auto_mode;
-                                auto_deadline = 0;
-                            } else if (hit == 6) {
-                                engine.step(artc::Action::Skip);
-                                play_audio();
-                            } else if (hit >= 0) {
-                                // auto/voice buttons are decorative until their systems exist
+                            if (hit >= 0) {
+                                activate_message_button(hit);
                             } else {
+                                dock_cursor = -1;
+                                renderer.set_dock_cursor(-1);
                                 advance_text();
                             }
+                        } else if (in_select) {
+                            engine.step(action);
+                            play_audio();
                         } else {
                             if (action == artc::Action::Next ||
-                                action == artc::Action::Confirm ||
-                                action == artc::Action::Skip) {
-                                advance_text();
+                                action == artc::Action::Confirm) {
+                                if (skip_mode || auto_mode) {
+                                    skip_mode = false;
+                                    auto_mode = false;
+                                } else {
+                                    advance_text();
+                                }
+                            } else if (action == artc::Action::Skip) {
+                                if (settings.ctrl_skip) advance_text(true);
                             } else {
                                 engine.step(action);
                                 play_audio();
@@ -855,16 +1011,19 @@ int main(int argc, char** argv) {
                     }
 
                     if (screen == Screen::Settings) {
-                        const int item_count = settings_page == 1 ? 8 : (settings_page == 2 ? 6 : 1);
+                        const int max_pages = sheet_title ? 5 : 3;
+                        const int item_count = sheet_title
+                            ? (settings_page == 1 ? 6 : (settings_page == 2 ? 8 : (settings_page == 3 ? 10 : (settings_page == 4 ? 10 : 1))))
+                            : (settings_page == 1 ? 8 : (settings_page == 2 ? 6 : 1));
                         if (action == artc::Action::Menu || action == artc::Action::Back ||
                             action == artc::Action::ToggleUi) {
                             save_current_settings();
                             screen = menu_return;
                         } else if (action == artc::Action::PageLeft) {
-                            settings_page = std::max(1, settings_page - 1);
+                            settings_page = (settings_page <= 1) ? max_pages : (settings_page - 1);
                             settings_cursor = 0;
                         } else if (action == artc::Action::PageRight) {
-                            settings_page = std::min(3, settings_page + 1);
+                            settings_page = (settings_page >= max_pages) ? 1 : (settings_page + 1);
                             settings_cursor = 0;
                         } else if (action == artc::Action::Pointer) {
                             int x = 0;
@@ -942,7 +1101,56 @@ int main(int argc, char** argv) {
                                 action == artc::Action::Left ? -1.0f : 1.0f;
                             const bool activate = action == artc::Action::Confirm ||
                                                   action == artc::Action::Next;
-                            if (settings_page == 1) {
+                            if (sheet_title) {
+                                if (settings_page == 1) {
+                                    if (settings_cursor == 0) settings.fullscreen = !settings.fullscreen;
+                                    else if (settings_cursor == 1) settings.effect = !settings.effect;
+                                    else if (settings_cursor == 2) settings.tablet_ui = !settings.tablet_ui;
+                                    else if (settings_cursor == 3) {
+                                        settings.finish_mode = (settings.finish_mode + (direction < 0 ? 2 : 1)) % 3;
+                                    } else if (settings_cursor == 4) {
+                                        settings.sys_voice_char = (settings.sys_voice_char + (direction < 0 ? 3 : 1)) % 4;
+                                    } else if (settings_cursor == 5) {
+                                        if (activate) settings.sys_voice_on = !settings.sys_voice_on;
+                                        else settings.sysse_volume += direction * 0.05f;
+                                    }
+                                } else if (settings_page == 2) {
+                                    if (settings_cursor == 0) settings.text_speed += direction * 0.2f;
+                                    else if (settings_cursor == 1) settings.auto_speed += direction * 0.2f;
+                                    else if (settings_cursor == 2) settings.window_alpha += direction * 0.05f;
+                                    else if (settings_cursor == 3) settings.text_color = !settings.text_color;
+                                    else if (settings_cursor == 4) settings.skip_unread = !settings.skip_unread;
+                                    else if (settings_cursor == 5) settings.ctrl_skip = !settings.ctrl_skip;
+                                    else if (settings_cursor == 6) settings.skip_continue = !settings.skip_continue;
+                                    else if (settings_cursor == 7) settings.auto_continue = !settings.auto_continue;
+                                } else if (settings_page == 3) {
+                                    if (settings_cursor == 0) settings.master_volume += direction * 0.05f;
+                                    else if (settings_cursor == 1) settings.bgm_volume += direction * 0.05f;
+                                    else if (settings_cursor == 2) settings.se_volume += direction * 0.05f;
+                                    else if (settings_cursor == 3) settings.voice_volume += direction * 0.05f;
+                                    else if (settings_cursor == 4) settings.sysse_volume += direction * 0.05f;
+                                    else if (settings_cursor == 5) settings.bgv_volume += direction * 0.05f;
+                                    else if (settings_cursor == 6) settings.bgm_voice_volume += direction * 0.05f;
+                                    else if (settings_cursor == 7) settings.bgm_voice_fade = !settings.bgm_voice_fade;
+                                    else if (settings_cursor == 8) settings.voice_skip = !settings.voice_skip;
+                                    else if (settings_cursor == 9) settings.auto_stop = !settings.auto_stop;
+                                } else if (settings_page == 4) {
+                                    const int ci = std::clamp(settings_cursor, 0, 9);
+                                    if (activate) settings.char_voice_on[ci] = !settings.char_voice_on[ci];
+                                    else settings.char_voice_volume[ci] = std::clamp(settings.char_voice_volume[ci] + direction * 0.05f, 0.0f, 1.0f);
+                                }
+                                settings.text_speed = std::clamp(settings.text_speed, 0.2f, 3.0f);
+                                settings.auto_speed = std::clamp(settings.auto_speed, 0.2f, 3.0f);
+                                settings.window_alpha = std::clamp(settings.window_alpha, 0.0f, 1.0f);
+                                settings.master_volume = std::clamp(settings.master_volume, 0.0f, 1.0f);
+                                settings.bgm_volume = std::clamp(settings.bgm_volume, 0.0f, 1.0f);
+                                settings.se_volume = std::clamp(settings.se_volume, 0.0f, 1.0f);
+                                settings.voice_volume = std::clamp(settings.voice_volume, 0.0f, 1.0f);
+                                settings.sysse_volume = std::clamp(settings.sysse_volume, 0.0f, 1.0f);
+                                settings.bgv_volume = std::clamp(settings.bgv_volume, 0.0f, 1.0f);
+                                settings.bgm_voice_volume = std::clamp(settings.bgm_voice_volume, 0.0f, 1.0f);
+                                save_current_settings();
+                            } else if (settings_page == 1) {
                                 if (settings_cursor == 0) {
                                     if (activate || action == artc::Action::Left ||
                                         action == artc::Action::Right) settings.fullscreen = !settings.fullscreen;
@@ -1132,10 +1340,11 @@ int main(int argc, char** argv) {
             if (screen != previous_screen) {
                 previous_screen = screen;
                 screen_changed_ms = SDL_GetTicks();
+                fade_is_white = false;
             }
             {
                 const float age = static_cast<float>(SDL_GetTicks() - screen_changed_ms);
-                renderer.set_fade(std::max(0.0f, 1.0f - age / 700.0f));
+                renderer.set_fade(std::max(0.0f, 1.0f - age / 700.0f), fade_is_white);
             }
 
             if (screen == Screen::Brand) {
@@ -1174,11 +1383,25 @@ int main(int argc, char** argv) {
                 if (screen == Screen::Brand) renderer.present();
                 SDL_Delay(16);
             } else if (screen == Screen::Game) {
-                if (input.skip_held()) {
-                    const Uint32 now = SDL_GetTicks();
-                    if (now - last_skip >= 80) {
-                        advance_text();
-                        last_skip = now;
+                const bool in_select = engine.snapshot().select.active;
+                if (in_select) {
+                    if (!settings.skip_continue) skip_mode = false;
+                    if (!settings.auto_continue) auto_mode = false;
+                }
+                const bool line_is_read = read_lines.count(current_line_key()) > 0;
+                renderer.set_mode_flags(auto_mode, skip_mode);
+                renderer.set_line_read_tint(settings.text_color && line_is_read);
+
+                const bool held_skip = settings.ctrl_skip && input.skip_held();
+                if (!in_select && (skip_mode || held_skip)) {
+                    if (!settings.skip_unread && !line_is_read && !held_skip) {
+                        skip_mode = false;
+                    } else if (settings.skip_unread || line_is_read) {
+                        const Uint32 now = SDL_GetTicks();
+                        if (now - last_skip >= 55) {
+                            advance_text(true);
+                            last_skip = now;
+                        }
                     }
                 }
                 const std::string& event_asset = engine.snapshot().background;
@@ -1193,28 +1416,36 @@ int main(int argc, char** argv) {
                 if (text != last_revealed_text) {
                     last_revealed_text = text;
                     reveal_chars = 0;
+                    reveal_accum = 0.0f;
                     reveal_tick = SDL_GetTicks();
                 }
                 const std::size_t total_chars = utf8_length(text);
                 if (reveal_chars < total_chars) {
                     const Uint32 now = SDL_GetTicks();
                     const Uint32 elapsed = now - reveal_tick;
-                    if (elapsed > 0) {
-                        const std::size_t add = static_cast<std::size_t>(
-                            elapsed * 0.045f * settings.text_speed);
-                        reveal_chars = std::min(total_chars, reveal_chars + std::max<std::size_t>(1, add));
-                        reveal_tick = now;
+                    reveal_tick = now;
+                    if (settings.text_speed >= 2.95f) {
+                        reveal_chars = total_chars;
+                        reveal_accum = static_cast<float>(total_chars);
+                    } else if (elapsed > 0) {
+                        const float chars_per_sec = 8.0f + settings.text_speed * 28.0f;
+                        reveal_accum += (static_cast<float>(elapsed) / 1000.0f) * chars_per_sec;
+                        reveal_chars = std::min(total_chars, static_cast<std::size_t>(reveal_accum));
                     }
                 }
                 renderer.set_text_reveal(reveal_chars);
-                if (auto_mode && !text.empty() && reveal_chars >= total_chars) {
-                    const Uint32 now = SDL_GetTicks();
-                    if (auto_deadline == 0) {
-                        auto_deadline = now + static_cast<Uint32>(
-                            1800.0f / std::max(0.5f, settings.auto_speed));
-                    } else if (now >= auto_deadline) {
-                        advance_text();
+                if (!in_select && auto_mode && !text.empty() && reveal_chars >= total_chars) {
+                    if (settings.auto_stop && audio.voice_playing()) {
                         auto_deadline = 0;
+                    } else {
+                        const Uint32 now = SDL_GetTicks();
+                        if (auto_deadline == 0) {
+                            const float wait_ms = 2400.0f / std::max(0.25f, settings.auto_speed);
+                            auto_deadline = now + static_cast<Uint32>(wait_ms);
+                        } else if (now >= auto_deadline) {
+                            advance_text(true);
+                            auto_deadline = 0;
+                        }
                     }
                 } else {
                     auto_deadline = 0;

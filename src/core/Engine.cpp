@@ -33,14 +33,14 @@ std::string strip_ast(const std::string& name) {
 }
 
 int parse_color(const std::string& value) {
-    try {
-        if (starts_with(value, "0x") || starts_with(value, "0X")) {
-            return static_cast<int>(std::stoul(value.substr(2), nullptr, 16));
-        }
-        return std::stoi(value);
-    } catch (...) {
-        return 0;
+    if (value.empty()) return 0;
+    char* end = nullptr;
+    if (starts_with(value, "0x") || starts_with(value, "0X")) {
+        const unsigned long v = std::strtoul(value.c_str() + 2, &end, 16);
+        return (end != value.c_str() + 2) ? static_cast<int>(v) : 0;
     }
+    const long v = std::strtol(value.c_str(), &end, 10);
+    return (end != value.c_str()) ? static_cast<int>(v) : 0;
 }
 
 bool truthy(const nlohmann::json& value) {
@@ -120,12 +120,14 @@ BgmState bgm_from_json(const nlohmann::json& value) {
 
 nlohmann::json select_to_json(const SelectState& select) {
     nlohmann::json value = {
-        {"active", select.active}, {"cursor", select.cursor},
+        {"active", select.active}, {"is_map", select.is_map}, {"cursor", select.cursor},
     };
     value["options"] = nlohmann::json::array();
     for (const auto& option : select.options) {
         value["options"].push_back({
             {"text", option.text}, {"file", option.file}, {"label", option.label},
+            {"map_place", option.map_place}, {"map_char", option.map_char},
+            {"map_var", option.map_var}, {"map_next_count", option.map_next_count},
         });
     }
     return value;
@@ -134,6 +136,7 @@ nlohmann::json select_to_json(const SelectState& select) {
 SelectState select_from_json(const nlohmann::json& value) {
     SelectState select;
     select.active = value.value("active", false);
+    select.is_map = value.value("is_map", false);
     select.cursor = value.value("cursor", 0);
     if (value.contains("options") && value["options"].is_array()) {
         for (const auto& option : value["options"]) {
@@ -141,6 +144,10 @@ SelectState select_from_json(const nlohmann::json& value) {
             item.text = option.value("text", "");
             item.file = option.value("file", "");
             item.label = option.value("label", "");
+            item.map_place = option.value("map_place", 0);
+            item.map_char = option.value("map_char", -1);
+            item.map_var = option.value("map_var", "");
+            item.map_next_count = option.value("map_next_count", 0);
             select.options.push_back(std::move(item));
         }
     }
@@ -205,15 +212,30 @@ void Engine::step(Action action) {
         return;  // presentation-only OSD
     }
     if (select_.active) {
-        if ((action == Action::Up || action == Action::SelectUp) && !select_.options.empty()) {
+        if ((action == Action::Up || action == Action::SelectUp || action == Action::Left) &&
+            !select_.options.empty()) {
             select_.cursor = (select_.cursor + static_cast<int>(select_.options.size()) - 1) %
                              static_cast<int>(select_.options.size());
-        } else if ((action == Action::Down || action == Action::SelectDown) && !select_.options.empty()) {
+        } else if ((action == Action::Down || action == Action::SelectDown || action == Action::Right) &&
+                   !select_.options.empty()) {
             select_.cursor = (select_.cursor + 1) % static_cast<int>(select_.options.size());
         } else if (action == Action::Confirm || action == Action::Next) {
             if (!select_.options.empty()) {
+                const bool was_map = select_.is_map;
                 SelectOption selected = select_.options[select_.cursor];
                 select_ = {};
+                if (was_map) {
+                    if (!selected.map_var.empty()) {
+                        local_vars_[selected.map_var] = selected.map_next_count;
+                    }
+                    snapshot_.flash = {};
+                    active_fgs_.clear();
+                    cg_layers_.clear();
+                    current_bgm_ = {};
+                    AudioCommand stop_bgm;
+                    stop_bgm.kind = AudioKind::BgmStop;
+                    audio_queue_.push_back(std::move(stop_bgm));
+                }
                 if (!selected.file.empty()) {
                     const std::string name = strip_ast(selected.file) + ".ast";
                     if (!load_script(name)) {
@@ -236,7 +258,7 @@ void Engine::step(Action action) {
                 }
                 run_until_wait();
             }
-        } else if (action == Action::Cancel) {
+        } else if (action == Action::Cancel && !select_.is_map) {
             select_ = {};
             run_until_wait();
         }
@@ -557,14 +579,19 @@ void Engine::cmd_bg(const Command& command) {
     std::string prefix = command.str("path", ":bg/");
     trace("bg file=" + file + " prefix=" + prefix);
     auto path = resolve_magic_file(prefix, file, config_.image_ext());
+    if (!path) {
+        path = resolve_magic_file(prefix, file, ".ipt");
+    }
     if (!path) return;
     trace("bg resolved=" + *path);
-    if (prefix == ":ev/") {
-        // Event CGs are full-screen scene replacements, not overlays like
-        // :cg/ cinema frames.  The original scene's standing sprites must not
-        // remain on top of the event art.
+    if (prefix.rfind(":ev/", 0) == 0 || file == "black" || file == "white") {
+        // Event CGs and full black/white scene wipes clear standing sprites & overlays.
         active_fgs_.clear();
         cg_layers_.clear();
+    }
+    if (prefix == ":ani/") {
+        // Animation overlays (e.g. speedlines like :ani/line1) must never replace the main background.
+        return;
     }
     if (prefix == ":cg/") {
         const int id = command.integer("id", command.integer("lv", 0));
@@ -577,6 +604,7 @@ void Engine::cmd_bg(const Command& command) {
 void Engine::cmd_cgdel(const Command& command) {
     const int id = command.integer("id", -1);
     if (id == -1) {
+        active_fgs_.clear();
         cg_layers_.clear();
         return;
     }
@@ -621,6 +649,10 @@ void Engine::cmd_fg(const Command& command) {
     sprite.mode = mode;
     sprite.size = command.str("size");
     sprite.scale = config_.fg_scale(sprite.size);
+    const double zoom = command.number("zoom", 100.0);
+    if (zoom > 0.0 && zoom != 100.0) {
+        sprite.scale *= (zoom / 100.0);
+    }
 
     if (!face.empty()) {
         auto face_path = resolve_magic_file(path_prefix, face, config_.image_ext());
@@ -633,6 +665,8 @@ void Engine::cmd_fg(const Command& command) {
             }
         }
     }
+    // Artemis fg overlays are ex01..ex04; ex05 is an alternate body sprite
+    // (e.g. naked patch replacement), never drawn on top of body+face.
     for (int i = 1; i <= 4; ++i) {
         const std::string key = "ex0" + std::to_string(i);
         const std::string ex_name = command.str(key);
@@ -793,6 +827,64 @@ bool Engine::begin_select(const Command& command) {
     const Command& first = block.commands[index];
     if (first.name != "select") return false;
 
+    // Raspberry Cube map selection: {"select", mode="ex", func="map"}
+    if (first.str("mode") == "ex" && first.str("func") == "map") {
+        struct MapCharDef {
+            const char* var;
+            const char* label;
+            int places[3];
+            const char* scripts[3];
+        };
+        static const MapCharDef defs[4] = {
+            {"ruri", "\xE7\x91\xA0\xE8\x8E\x89", {1, 1, 5},
+             {"\xE7\x91\xA0\xE8\x8E\x89-01", "\xE7\x91\xA0\xE8\x8E\x89-02", "\xE7\x91\xA0\xE8\x8E\x89-04"}},
+            {"miko", "\xE7\xBE\x8E\xE7\x90\xB4", {2, 6, 2},
+             {"\xE7\xBE\x8E\xE7\x90\xB4-01", "\xE7\xBE\x8E\xE7\x90\xB4-02", "\xE7\xBE\x8E\xE7\x90\xB4-04"}},
+            {"yuu_", "\xE6\x82\xA0", {4, 7, 3},
+             {"\xE6\x82\xA0-01", "\xE6\x82\xA0-02", "\xE6\x82\xA0-04"}},
+            {"mina", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8", {8, 8, 8},
+             {"\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-01", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-02", "\xE3\x81\xBF\xE3\x81\xAA\xE3\x81\xA8-04"}},
+        };
+        for (int ci = 0; ci < 4; ++ci) {
+            int cur = 0;
+            auto it = local_vars_.find(defs[ci].var);
+            if (it != local_vars_.end() && it->second.is_number()) {
+                cur = it->second.get<int>();
+            }
+            if (cur < 0 || cur >= 3) continue;
+            SelectOption opt;
+            opt.text = defs[ci].label;
+            opt.file = defs[ci].scripts[cur];
+            opt.map_place = defs[ci].places[cur];
+            opt.map_char = ci;
+            opt.map_var = defs[ci].var;
+            opt.map_next_count = (cur + 1 >= 3) ? -1 : (cur + 1);
+            options.push_back(std::move(opt));
+        }
+        if (options.empty()) return false;
+        command_index_ = index + 1;
+        snapshot_.flash = {};
+        select_.active = true;
+        select_.is_map = true;
+        select_.cursor = 0;
+        select_.options = std::move(options);
+        if (const BgmEntry* entry = config_.bgm("bgm021")) {
+            AudioCommand cmd;
+            cmd.kind = AudioKind::Bgm;
+            const std::string dir = config_.resolve_magic(":bgm/");
+            cmd.path = dir + entry->intro;
+            cmd.next_path = dir + entry->loop;
+            cmd.loop = true;
+            current_bgm_.logical_name = "bgm021";
+            current_bgm_.path = cmd.path;
+            current_bgm_.next_path = cmd.next_path;
+            current_bgm_.loop = true;
+            current_bgm_.valid = true;
+            audio_queue_.push_back(std::move(cmd));
+        }
+        return true;
+    }
+
     for (; index < static_cast<int>(block.commands.size()); ++index) {
         const Command& current = block.commands[index];
         if (current.name != "select") break;
@@ -866,12 +958,15 @@ nlohmann::json Engine::variable_value(const std::string& expression) const {
         auto it = local_vars_.find(expr.substr(2));
         return it == local_vars_.end() ? nlohmann::json(nullptr) : it->second;
     }
-    try {
-        if (expr.find('.') != std::string::npos) return std::stod(expr);
-        return std::stoll(expr);
-    } catch (...) {
+    char* end = nullptr;
+    if (expr.find('.') != std::string::npos) {
+        const double dv = std::strtod(expr.c_str(), &end);
+        if (end && *end == '\0' && end != expr.c_str()) return dv;
         return expr;
     }
+    const long long iv = std::strtoll(expr.c_str(), &end, 10);
+    if (end && *end == '\0' && end != expr.c_str()) return iv;
+    return expr;
 }
 
 bool Engine::evaluate_condition(const std::string& expression) const {

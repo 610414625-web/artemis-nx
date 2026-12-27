@@ -131,6 +131,9 @@ def patch_nacp_titles(path: Path, title: str) -> None:
 def write_npdm_json(path: Path, title_id: str) -> None:
     npdm = {
         "name": "artemis_runner",
+        "program_id": f"0x{title_id}",
+        "program_id_range_min": "0x0100000000000000",
+        "program_id_range_max": "0x01ffffffffffffff",
         "title_id": f"0x{title_id}",
         "title_id_range_min": "0x0100000000000000",
         "title_id_range_max": "0x01ffffffffffffff",

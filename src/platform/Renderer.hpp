@@ -24,6 +24,7 @@ public:
     ~TextureCache();
 
     SDL_Texture* get(const std::filesystem::path& path);
+    void evict(const std::filesystem::path& path);
     void clear();
     std::size_t size() const { return entries_.size(); }
     std::size_t capacity() const { return capacity_; }
@@ -50,12 +51,16 @@ public:
 
     void draw(const GameSnapshot& snapshot);
     void present();
-    void set_fade(float alpha) { fade_alpha_ = alpha; }
+    void set_fade(float alpha, bool white = false) {
+        fade_alpha_ = alpha;
+        fade_white_ = white;
+    }
     void begin_press(int x, int y, int w, int h) {
         press_x_ = x; press_y_ = y; press_w_ = w; press_h_ = h;
         press_started_ms_ = SDL_GetTicks();
     }
     bool save_png(const std::string& path);
+    bool save_thumbnail(const GameSnapshot& snapshot, const std::string& path);
     bool window_to_logical(int window_x, int window_y, int& logical_x, int& logical_y) const;
     void draw_title(const std::vector<std::string>& items, int cursor,
                     bool continue_enabled = true);
@@ -74,6 +79,12 @@ public:
         textbox_alpha_ = textbox_alpha;
     }
     void set_text_reveal(std::size_t chars) { text_reveal_ = chars; }
+    void set_dock_cursor(int cursor) { dock_cursor_ = cursor; }
+    void set_mode_flags(bool auto_on, bool skip_on) {
+        auto_active_ = auto_on;
+        skip_active_ = skip_on;
+    }
+    void set_line_read_tint(bool tinted) { line_read_tint_ = tinted; }
     TextureCache& textures() { return *textures_; }
 
 private:
@@ -91,12 +102,17 @@ private:
     bool effects_enabled_ = true;
     Uint8 textbox_alpha_ = 255;
     float fade_alpha_ = 0.0f;
+    bool fade_white_ = false;
     int press_x_ = 0;
     int press_y_ = 0;
     int press_w_ = 0;
     int press_h_ = 0;
     Uint32 press_started_ms_ = 0;
     std::size_t text_reveal_ = static_cast<std::size_t>(-1);
+    int dock_cursor_ = -1;
+    bool auto_active_ = false;
+    bool skip_active_ = false;
+    bool line_read_tint_ = false;
 
     int body_size_ = 38;
     int body_left_ = 115;
@@ -123,7 +139,7 @@ private:
                    SDL_Color outline, int x, int y, int wrap_width,
                    int line_height);
     void draw_sprite(const std::string& relative, int x, int y, int w, int h,
-                     int source_y = 0);
+                     int source_y = 0, int source_x = 0);
     static std::vector<std::string> wrap_text(TTF_Font* font, const std::string& text,
                                               int width);
     static SDL_Color parse_color(const std::string& value, SDL_Color fallback);
@@ -148,9 +164,25 @@ private:
                        SDL_Color outline, int x, int y);
     void clear_text_cache();
 
+    struct IptTile {
+        std::string file;
+        int x = 0;
+        int y = 0;
+    };
+    struct IptSprite {
+        int base_x = 0;
+        int base_y = 0;
+        int base_w = 0;
+        int base_h = 0;
+        std::vector<IptTile> tiles;
+    };
+    const IptSprite* load_ipt(const std::string& relative);
+    void draw_ipt(const std::string& relative);
+
     std::list<std::string> text_lru_;
     std::unordered_map<std::string, TextEntry> text_cache_;
     std::unordered_map<std::string, std::vector<std::string>> wrap_cache_;
+    std::unordered_map<std::string, IptSprite> ipt_cache_;
 };
 
 }  // namespace artc

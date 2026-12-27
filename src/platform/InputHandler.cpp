@@ -77,7 +77,7 @@ std::vector<Action> InputHandler::poll() {
 }
 
 std::vector<Action> InputHandler::handle_event(const SDL_Event& event) {
-    if (!pending_.empty()) {
+    if (event.type == SDL_USEREVENT && !pending_.empty()) {
         std::vector<Action> actions(pending_.begin(), pending_.end());
         pending_.clear();
         return actions;
@@ -88,6 +88,7 @@ std::vector<Action> InputHandler::handle_event(const SDL_Event& event) {
             actions.push_back(Action::Quit);
             break;
         case SDL_KEYDOWN:
+#ifndef __SWITCH__
             if (event.key.repeat) break;
             switch (event.key.keysym.sym) {
                 case SDLK_RETURN:
@@ -138,6 +139,7 @@ std::vector<Action> InputHandler::handle_event(const SDL_Event& event) {
                 default:
                     break;
             }
+#endif
             break;
         case SDL_MOUSEMOTION:
             pointer_x_ = event.motion.x;
@@ -152,8 +154,8 @@ std::vector<Action> InputHandler::handle_event(const SDL_Event& event) {
             if (event.button.button == SDL_BUTTON_RIGHT) actions.push_back(Action::ToggleUi);
             break;
         case SDL_FINGERDOWN: {
-            int window_width = 1024;
-            int window_height = 768;
+            int window_width = 1280;
+            int window_height = 720;
             SDL_Window* window = SDL_GetWindowFromID(event.tfinger.windowID);
             if (window) SDL_GetWindowSize(window, &window_width, &window_height);
             pointer_x_ = static_cast<int>(event.tfinger.x * window_width);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <string>
 #include <unordered_map>
@@ -23,6 +24,9 @@ public:
     void update();
     void shutdown();
     void set_volumes(float bgm, float se, float voice);
+    void set_bgm_voice_duck(bool enabled, float factor);
+    void set_char_voice(const std::array<float, 10>& volumes, const std::array<bool, 10>& enabled);
+    bool voice_playing() const;
 
     bool available() const { return available_; }
     int voice_channel() const { return 0; }
@@ -39,6 +43,12 @@ private:
     float bgm_volume_ = 1.0f;
     float se_volume_ = 1.0f;
     float voice_volume_ = 1.0f;
+    bool bgm_duck_enabled_ = true;
+    float bgm_duck_factor_ = 0.5f;
+    bool bgm_currently_ducked_ = false;
+    std::array<float, 10> char_voice_vol_ = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    std::array<bool, 10> char_voice_on_ = {true, true, true, true, true, true, true, true, true, true};
+    Mix_Chunk* voice_chunk_ = nullptr;
     std::unordered_map<std::string, Mix_Chunk*> chunks_;
 
     static AudioPlayer* active_;

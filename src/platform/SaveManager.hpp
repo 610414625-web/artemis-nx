@@ -13,6 +13,8 @@ struct SaveSlotInfo {
     int slot = 0;
     bool exists = false;
     std::string title;
+    std::string speaker;
+    std::string text;
     std::string saved_at;
     std::string script;
     std::string thumbnail;

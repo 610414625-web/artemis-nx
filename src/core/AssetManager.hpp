@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "Config.hpp"
@@ -35,10 +36,13 @@ private:
     const Config& config_;
     std::filesystem::path root_;
     WarningSink warning_sink_;
-    std::unordered_map<std::string, std::string> index_;
+    mutable std::unordered_map<std::string, std::string> index_;
+    mutable std::unordered_set<std::string> indexed_dirs_;
+    mutable std::unordered_set<std::string> missing_;
     mutable std::vector<std::string> warnings_;
     mutable std::string last_warning_;
 
+    void index_directory_once(const std::string& rel_dir) const;
     static std::string lower_ascii(const std::string& value);
     static std::string normalize_relative(const std::string& value);
 };

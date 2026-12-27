@@ -35,17 +35,46 @@ void AudioPlayer::set_volumes(float bgm, float se, float voice) {
     se_volume_ = se < 0.0f ? 0.0f : (se > 1.0f ? 1.0f : se);
     voice_volume_ = voice < 0.0f ? 0.0f : (voice > 1.0f ? 1.0f : voice);
     if (!available_) return;
-    Mix_VolumeMusic(static_cast<int>(bgm_volume_ * MIX_MAX_VOLUME));
+    const float eff_bgm = (bgm_duck_enabled_ && bgm_currently_ducked_)
+                              ? (bgm_volume_ * bgm_duck_factor_)
+                              : bgm_volume_;
+    Mix_VolumeMusic(static_cast<int>(eff_bgm * MIX_MAX_VOLUME));
     Mix_Volume(0, static_cast<int>(voice_volume_ * MIX_MAX_VOLUME));
     for (int channel = 1; channel < 8; ++channel) {
         Mix_Volume(channel, static_cast<int>(se_volume_ * MIX_MAX_VOLUME));
     }
 }
 
-void AudioPlayer::shutdown() {    if (!initialized_) return;
+void AudioPlayer::set_bgm_voice_duck(bool enabled, float factor) {
+    bgm_duck_enabled_ = enabled;
+    bgm_duck_factor_ = factor < 0.0f ? 0.0f : (factor > 1.0f ? 1.0f : factor);
+    if (!available_) return;
+    const float eff_bgm = (bgm_duck_enabled_ && voice_playing())
+                              ? (bgm_volume_ * bgm_duck_factor_)
+                              : bgm_volume_;
+    bgm_currently_ducked_ = (bgm_duck_enabled_ && voice_playing());
+    Mix_VolumeMusic(static_cast<int>(eff_bgm * MIX_MAX_VOLUME));
+}
+
+void AudioPlayer::set_char_voice(const std::array<float, 10>& volumes,
+                                 const std::array<bool, 10>& enabled) {
+    char_voice_vol_ = volumes;
+    char_voice_on_ = enabled;
+}
+
+bool AudioPlayer::voice_playing() const {
+    return available_ && Mix_Playing(0) != 0;
+}
+
+void AudioPlayer::shutdown() {
+    if (!initialized_) return;
     Mix_HaltChannel(-1);
     stop_music();
     Mix_HookMusicFinished(nullptr);
+    if (voice_chunk_) {
+        Mix_FreeChunk(voice_chunk_);
+        voice_chunk_ = nullptr;
+    }
     for (auto& [path, chunk] : chunks_) {
         (void)path;
         if (chunk) Mix_FreeChunk(chunk);
@@ -78,12 +107,34 @@ void AudioPlayer::play(const std::vector<AudioCommand>& commands) {
                 Mix_HaltChannel(0);
                 break;
             case AudioKind::Voice: {
-                Mix_Chunk* chunk = load_chunk(command.path);
-                if (chunk) {
-                    Mix_HaltChannel(0);
-                    if (Mix_PlayChannel(0, chunk, 0) < 0) {
+                // Apply per-character voice toggle & volume (Raspberry Cube prefixes)
+                float char_scale = 1.0f;
+                bool char_enabled = true;
+                static const char* prefixes[10] = {
+                    "/rur", "/mik", "/you", "/min", "/mai",
+                    "/pow", "/ei",  "/mobo","/mobw","/mobm",
+                };
+                for (int ci = 0; ci < 10; ++ci) {
+                    if (command.path.find(prefixes[ci]) != std::string::npos) {
+                        char_enabled = char_voice_on_[ci];
+                        char_scale = char_voice_vol_[ci];
+                        break;
+                    }
+                }
+                Mix_HaltChannel(0);
+                if (voice_chunk_) {
+                    Mix_FreeChunk(voice_chunk_);
+                    voice_chunk_ = nullptr;
+                }
+                if (!char_enabled || char_scale <= 0.001f) break;
+                voice_chunk_ = Mix_LoadWAV(asset_path(command.path).c_str());
+                if (voice_chunk_) {
+                    Mix_Volume(0, static_cast<int>(voice_volume_ * char_scale * MIX_MAX_VOLUME));
+                    if (Mix_PlayChannel(0, voice_chunk_, 0) < 0) {
                         warn(std::string("voice play failed: ") + Mix_GetError());
                     }
+                } else {
+                    warn("cannot load voice: " + command.path + ": " + Mix_GetError());
                 }
                 break;
             }
@@ -115,6 +166,13 @@ void AudioPlayer::play(const std::vector<AudioCommand>& commands) {
 
 void AudioPlayer::update() {
     if (!available_) return;
+    // Dynamic BGM ducking while a voice line is playing
+    const bool want_duck = bgm_duck_enabled_ && (Mix_Playing(0) != 0);
+    if (want_duck != bgm_currently_ducked_) {
+        bgm_currently_ducked_ = want_duck;
+        const float eff_bgm = want_duck ? (bgm_volume_ * bgm_duck_factor_) : bgm_volume_;
+        Mix_VolumeMusic(static_cast<int>(eff_bgm * MIX_MAX_VOLUME));
+    }
     if (!music_finished_.exchange(false)) return;
     if (next_music_.empty()) return;
     const std::string next = next_music_;
@@ -166,6 +224,14 @@ Mix_Chunk* AudioPlayer::load_chunk(const std::string& relative) {
     if (relative.empty()) return nullptr;
     auto it = chunks_.find(relative);
     if (it != chunks_.end()) return it->second;
+    if (chunks_.size() >= 32) {
+        for (int ch = 1; ch < 8; ++ch) Mix_HaltChannel(ch);
+        for (auto& [p, c] : chunks_) {
+            (void)p;
+            if (c) Mix_FreeChunk(c);
+        }
+        chunks_.clear();
+    }
     Mix_Chunk* chunk = Mix_LoadWAV(asset_path(relative).c_str());
     if (!chunk) {
         warn("cannot load audio: " + relative + ": " + Mix_GetError());

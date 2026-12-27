@@ -43,25 +43,29 @@ AssetManager::AssetManager(const Config& config, std::filesystem::path root,
         warn("game root is not a directory: " + root_.string());
         return;
     }
-    for (auto it = std::filesystem::recursive_directory_iterator(
-             root_, std::filesystem::directory_options::skip_permission_denied, ec);
-         it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    // Lazy directory indexing: avoid recursively scanning tens of thousands of
+    // unpacked files at startup (which stalls HOS/Switch SD card I/O).
+}
+
+void AssetManager::index_directory_once(const std::string& rel_dir) const {
+    const std::string key = lower_ascii(rel_dir);
+    if (!indexed_dirs_.insert(key).second) return;
+
+    std::error_code ec;
+    const auto dir_path = rel_dir.empty() ? root_ : (root_ / from_utf8_relative(rel_dir));
+    if (!std::filesystem::is_directory(dir_path, ec)) return;
+
+    for (auto it = std::filesystem::directory_iterator(
+             dir_path, std::filesystem::directory_options::skip_permission_denied, ec);
+         it != std::filesystem::directory_iterator(); it.increment(ec)) {
         if (ec) {
             ec.clear();
             continue;
         }
-        if (!it->is_regular_file(ec)) {
-            ec.clear();
-            continue;
-        }
-        std::error_code rel_ec;
-        const auto relative = std::filesystem::relative(it->path(), root_, rel_ec);
-        if (rel_ec) {
-            rel_ec.clear();
-            continue;
-        }
-        const std::string rel_utf8 = to_utf8_generic(relative);
-        index_[lower_ascii(rel_utf8)] = rel_utf8;
+        const std::string fname = to_utf8_generic(it->path().filename());
+        if (fname.empty()) continue;
+        const std::string rel = rel_dir.empty() ? fname : (rel_dir + "/" + fname);
+        index_[lower_ascii(rel)] = rel;
     }
 }
 
@@ -84,17 +88,27 @@ bool AssetManager::exists(const std::string& relative) const {
     const std::string normalized = normalize_relative(relative);
     const std::string lower = lower_ascii(normalized);
     if (index_.find(lower) != index_.end()) return true;
+    if (missing_.find(lower) != missing_.end()) return false;
+
     std::error_code ec;
     const auto exact_path = root_ / from_utf8_relative(normalized);
-    if (std::filesystem::is_regular_file(exact_path, ec)) return true;
-    std::ifstream probe_exact(exact_path, std::ios::binary);
-    if (probe_exact.good()) return true;
+    if (std::filesystem::is_regular_file(exact_path, ec)) {
+        index_[lower] = normalized;
+        return true;
+    }
     if (lower != normalized) {
         const auto lower_path = root_ / from_utf8_relative(lower);
-        if (std::filesystem::is_regular_file(lower_path, ec)) return true;
-        std::ifstream probe_lower(lower_path, std::ios::binary);
-        if (probe_lower.good()) return true;
+        if (std::filesystem::is_regular_file(lower_path, ec)) {
+            index_[lower] = lower;
+            return true;
+        }
     }
+    const auto slash = normalized.find_last_of('/');
+    const std::string parent = (slash == std::string::npos) ? "" : normalized.substr(0, slash);
+    index_directory_once(parent);
+    if (index_.find(lower) != index_.end()) return true;
+
+    missing_.insert(lower);
     return false;
 }
 
@@ -105,20 +119,33 @@ std::optional<std::string> AssetManager::resolve(const std::string& relative) co
     if (it != index_.end()) {
         return it->second;
     }
-    // Some console filesystems expose files through open/read but not through
-    // std::filesystem directory iteration.  Try exact case first, then lower-case.
+    if (missing_.find(lower) != missing_.end()) {
+        return std::nullopt;
+    }
+
     std::error_code ec;
     const auto exact = root_ / from_utf8_relative(normalized);
-    if (std::filesystem::is_regular_file(exact, ec)) return normalized;
-    std::ifstream probe_exact(exact, std::ios::binary);
-    if (probe_exact.good()) return normalized;
-
+    if (std::filesystem::is_regular_file(exact, ec)) {
+        index_[lower] = normalized;
+        return normalized;
+    }
     if (lower != normalized) {
         const auto direct = root_ / from_utf8_relative(lower);
-        if (std::filesystem::is_regular_file(direct, ec)) return lower;
-        std::ifstream probe(direct, std::ios::binary);
-        if (probe.good()) return lower;
+        if (std::filesystem::is_regular_file(direct, ec)) {
+            index_[lower] = lower;
+            return lower;
+        }
     }
+
+    const auto slash = normalized.find_last_of('/');
+    const std::string parent = (slash == std::string::npos) ? "" : normalized.substr(0, slash);
+    index_directory_once(parent);
+    it = index_.find(lower);
+    if (it != index_.end()) {
+        return it->second;
+    }
+
+    missing_.insert(lower);
     warn("missing resource: " + normalized);
     return std::nullopt;
 }
