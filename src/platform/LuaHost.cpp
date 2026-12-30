@@ -78,6 +78,13 @@ double pf_ms() {
     return (double)SDL_GetPerformanceCounter() * 1000.0 / freq;
 }
 
+// LUAHOST_TAGLOG=<n> enables verbose tag tracing for debugging on desktop.
+bool trace_on() {
+    static int v = -1;
+    if (v < 0) v = std::getenv("LUAHOST_TAGLOG") ? 1 : 0;
+    return v != 0;
+}
+
 void llog(const char* fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -292,6 +299,8 @@ struct Track {
     std::string id;
     bool is_music = false;
     int channel = -1;
+    Mix_Chunk* chunk = nullptr;      // owned PCM for non-music tracks
+    unsigned chan_epoch = 0;         // channel-busy token for finish events
     bool playing = false;
     bool loop = false;
     double gain = 1.0;
@@ -375,7 +384,9 @@ struct Host {
     bool audio_ok = false;
     Track bgm;
     bool music_finished_pending = false;
-    std::vector<int> channel_finished_pending;
+    struct ChanEvent { int ch; unsigned epoch; };
+    std::vector<ChanEvent> channel_finished_pending;
+    unsigned chan_epoch[32] = {0};
 
     // Lua entry functions
     bool have_frame_fn = false;
@@ -386,6 +397,9 @@ struct Host {
 
     // exe parameters exposed through var system="get_exe_parameter"
     std::map<std::string, std::string> exe_args;
+
+    // render skipping: only redraw when a tag changed something visual
+    bool dirty = true;
 
     // profiling (accumulated over a log window)
     double pf_ev = 0, pf_audio = 0, pf_lua = 0, pf_render = 0, pf_wait = 0;
@@ -754,12 +768,12 @@ void draw_layer(Layer& L) {
         int x1 = std::min(tw, cx0 + cw), y1 = std::min(th, cy0 + ch);
         if (x1 <= x0 || y1 <= y0) return;
         src.x = x0; src.y = y0; src.w = x1 - x0; src.h = y1 - y0;
-        dx += x0 * sx;
-        dy += y0 * sy;
+        // The clip sub-rect is shown AT the layer position (left/top): it is a
+        // window onto the source image, not an offset inside the image frame.
+        // (Button sprite sheets rely on this: e.g. hover variant rows are
+        // selected with clip y=173 while top stays on the button's own row.)
         dw = (x1 - x0) * sx;
         dh = (y1 - y0) * sy;
-        cx -= x0 * sx;
-        cy -= y0 * sy;
     }
     SDL_Rect dst{(int)std::lround(dx), (int)std::lround(dy), (int)std::lround(dw), (int)std::lround(dh)};
     SDL_SetTextureColorMod(tex, r, gg, b);
@@ -836,7 +850,9 @@ void music_finished_cb() {
 }
 
 void channel_finished_cb(int channel) {
-    if (g) g->channel_finished_pending.push_back(channel);
+    if (!g) return;
+    if (channel < 0 || channel >= 32) return;
+    g->channel_finished_pending.push_back({channel, g->chan_epoch[channel]});
 }
 
 std::string base_name_of(const std::string& p) {
@@ -870,16 +886,24 @@ void audio_update() {
     if (!g->audio_ok) return;
     const Uint32 now = SDL_GetTicks();
 
-    // handle finished channels
-    for (int ch : g->channel_finished_pending) {
+    // handle finished channels (ignore events that belong to a channel which
+    // has already been re-assigned to a newer sound: Mix_HaltChannel fires the
+    // callback synchronously and Mix_PlayChannel may immediately reuse the same
+    // channel index, which would otherwise mark the new voice as finished and
+    // leave the old one playing -> overlapping voices)
+    for (const auto& ev : g->channel_finished_pending) {
+        if (ev.ch < 0 || ev.ch >= 32) continue;
+        if (ev.epoch != g->chan_epoch[ev.ch]) continue;
         for (auto& kv : g->tracks) {
             Track& t = kv.second;
-            if (!t.is_music && t.channel == ch && t.playing) {
+            if (!t.is_music && t.channel == ev.ch && t.playing) {
                 t.playing = false;
                 t.channel = -1;
+                if (t.chunk) { Mix_FreeChunk(t.chunk); t.chunk = nullptr; }
                 if (!t.callback.empty()) {
                     g->finished_notes.push_back({t.id});
                 }
+                break;
             }
         }
     }
@@ -937,6 +961,7 @@ void audio_update() {
             t.stopping = false;
             t.playing = false;
             if (t.channel >= 0) Mix_HaltChannel(t.channel);
+            if (t.chunk) { Mix_FreeChunk(t.chunk); t.chunk = nullptr; }
             t.channel = -1;
         }
     }
@@ -1045,7 +1070,7 @@ void tag_lyc(lua_State* L, int idx, TagArgs& A) {
     std::string file = A.str("file");
     {
         static int lyc_logs = 0;
-        if (lyc_logs < 40) {
+        if (trace_on() || lyc_logs < 40) {
             ++lyc_logs;
             llog("lyc id=%s file=%s w=%.0f h=%.0f color=%s", id.c_str(), file.c_str(),
                  A.num("width"), A.num("height"), A.str("color").c_str());
@@ -1090,7 +1115,7 @@ void tag_lyprop(lua_State* L, int idx, TagArgs& A) {
     Layer& Lr = *Lp;
     {
         static int lyprop_logs = 0;
-        if (lyprop_logs < 30) {
+        if (trace_on() || lyprop_logs < 30) {
             ++lyprop_logs;
             llog("lyprop id=%s left=%s top=%s xscale=%s yscale=%s alpha=%s visible=%s clip=%s",
                  id.c_str(), A.str("left").c_str(), A.str("top").c_str(), A.str("xscale").c_str(),
@@ -1145,6 +1170,7 @@ void tag_chgmsg(lua_State* L, int idx, TagArgs& A) {
         Lr.msg = MsgState{};
     }
     double layered = A.num("layered", 0);
+    if (trace_on()) llog("chgmsg id=%s layered=%.0f", id.c_str(), layered);
     Lr.layered = layered != 0;
     Lr.width = Lr.height = 0;
 }
@@ -1178,6 +1204,11 @@ void tag_font(lua_State* L, int idx, TagArgs& A) {
     if (A.has("kerning")) m.f_kerning = (float)A.num("kerning", m.f_kerning);
     if (A.has("spacebottom")) m.f_spacebottom = (float)A.num("spacebottom", m.f_spacebottom);
     if (A.has("spacetop")) m.f_spacetop = (float)A.num("spacetop", m.f_spacetop);
+    if (trace_on()) {
+        llog("font layer=%s face=%s size=%d left=%.1f top=%.1f width=%.1f height=%.1f color=%06X shadow=%d",
+             g->cur_msg.c_str(), m.face.c_str(), m.f_size, m.f_left, m.f_top, m.f_width, m.f_height,
+             m.f_color, m.f_shadow);
+    }
 }
 
 void tag_print(lua_State* L, int idx, TagArgs& A) {
@@ -1186,9 +1217,9 @@ void tag_print(lua_State* L, int idx, TagArgs& A) {
     std::string data = A.str("data");
     {
         static int print_logs = 0;
-        if (print_logs < 10) {
+        if (trace_on() || print_logs < 10) {
             ++print_logs;
-            llog("print msg=%s len=%d", g->cur_msg.c_str(), (int)data.size());
+            llog("print msg=%s len=%d data=%s", g->cur_msg.c_str(), (int)data.size(), data.substr(0, 60).c_str());
         }
     }
     if (!data.empty()) message_print(Lp->msg, data);
@@ -1390,6 +1421,7 @@ void tag_seplay(TagArgs& A) {
     double time = A.num("time", 0);
     Track& t = g->tracks[id];
     if (t.channel >= 0) Mix_HaltChannel(t.channel);
+    if (t.chunk) { Mix_FreeChunk(t.chunk); t.chunk = nullptr; }
     t = Track{};
     t.id = id;
     t.is_music = false;
@@ -1422,7 +1454,10 @@ void tag_seplay(TagArgs& A) {
         return;
     }
     t.channel = ch;
+    t.chunk = chunk;
     t.playing = true;
+    g->chan_epoch[ch]++;
+    t.chan_epoch = g->chan_epoch[ch];
     set_channel_volume(t);
 }
 
@@ -1451,15 +1486,23 @@ void tag_sestop(TagArgs& A) {
             Track& t = kv.second;
             if (t.is_music) continue;
             if (t.channel >= 0) Mix_HaltChannel(t.channel);
+            if (t.chunk) { Mix_FreeChunk(t.chunk); t.chunk = nullptr; }
             t.playing = false;
             t.channel = -1;
         }
         return;
     }
     Track* t = find_track(id);
-    if (!t || !t->playing) return;
+    if (!t) return;
+    if (!t->playing) {
+        // already marked finished: make sure no stray channel keeps playing
+        if (t->channel >= 0) { Mix_HaltChannel(t->channel); t->channel = -1; }
+        if (t->chunk) { Mix_FreeChunk(t->chunk); t->chunk = nullptr; }
+        return;
+    }
     if (time <= 0) {
         if (t->channel >= 0) Mix_HaltChannel(t->channel);
+        if (t->chunk) { Mix_FreeChunk(t->chunk); t->chunk = nullptr; }
         t->playing = false;
         t->channel = -1;
     } else {
@@ -1530,9 +1573,19 @@ void process_tag(lua_State* L, int idx) {
     else if (lua_isnumber(L, -1)) name = lua_tostring(L, -1);
     lua_pop(L, 1);
     if (name.empty()) return;
+    if (name != "flip" && name != "var" && name != "mouse" && name != "caption" && name != "save" &&
+        name != "dialog" && name != "exec" && name != "splay" && name != "seplay" && name != "sstop" &&
+        name != "sestop" && name != "sfade" && name != "sefade" && name != "setonsoundfinish" &&
+        name != "delonsoundfinish")
+        g->dirty = true;
     {
         static int tag_count = 0;
-        if (tag_count < 60) {
+        static int tag_cap = -1;
+        if (tag_cap < 0) {
+            tag_cap = 60;
+            if (const char* tl = std::getenv("LUAHOST_TAGLOG")) tag_cap = std::atoi(tl);
+        }
+        if (tag_count < tag_cap) {
             ++tag_count;
             llog("tag: %s", name.c_str());
         }
@@ -1543,6 +1596,7 @@ void process_tag(lua_State* L, int idx) {
     else if (name == "lyprop") tag_lyprop(L, idx, A);
     else if (name == "lydel") {
         std::string id = A.str("id");
+        if (trace_on()) llog("lydel id=%s", id.c_str());
         if (!id.empty()) delete_layer(id);
     } else if (name == "flip") {
         // presented every frame
@@ -1867,6 +1921,36 @@ void quick_slot_action(bool save) {
     lua_settop(L, top);
 }
 
+// D-pad navigation: snap the virtual cursor onto the next selectable item of
+// the active menu (object button group or selection list) so a single press
+// immediately moves the highlight. Returns false when no menu is active.
+bool nav_action(int dir) {
+    lua_State* L = g->L;
+    if (!L) return false;
+    int top = lua_gettop(L);
+    lua_getglobal(L, "__kud_nav");
+    if (!lua_isfunction(L, -1)) {
+        lua_settop(L, top);
+        return false;
+    }
+    static const char* names[4] = {"up", "down", "left", "right"};
+    lua_pushstring(L, names[dir & 3]);
+    if (lua_pcall(L, 1, 2, 0) != 0) {
+        llog("nav error: %s", lua_tostring(L, -1));
+        lua_settop(L, top);
+        return false;
+    }
+    bool ok = lua_isnumber(L, -2) && lua_isnumber(L, -1);
+    if (ok) {
+        double x = lua_tonumber(L, -2), y = lua_tonumber(L, -1);
+        g->mouse_x = (float)std::max(0.0, std::min((double)g->stage_w, x));
+        g->mouse_y = (float)std::max(0.0, std::min((double)g->stage_h, y));
+        llog("nav %s -> %.0f,%.0f", names[dir & 3], g->mouse_x, g->mouse_y);
+    }
+    lua_settop(L, top);
+    return ok;
+}
+
 const char* kQuickHelpers =
     "function __kud_quick_slot()\n"
     "  local g = RL_BOOT and RL_BOOT.state and RL_BOOT.state()\n"
@@ -1894,6 +1978,90 @@ const char* kQuickHelpers =
     "  local ok, res = pcall(vm.save.load_slot, slot)\n"
     "  if not ok then return false, tostring(res) end\n"
     "  return res and true or false, 'slot ' .. tostring(slot)\n"
+    "end\n"
+    "function __kud_nav(dir)\n"
+    "  local g = RL_BOOT and RL_BOOT.state and RL_BOOT.state()\n"
+    "  if not g then return nil end\n"
+    "  local vm, host = g.vm, g.host\n"
+    "  if not (vm and host) then return nil end\n"
+    "  local mx, my = 0, 0\n"
+    "  if engine and engine.getMousePoint then mx, my = engine:getMousePoint() end\n"
+    "  local cand = {}\n"
+    "  local function add(x, y, w, h)\n"
+    "    if type(x) == 'number' and type(y) == 'number' and type(w) == 'number' and type(h) == 'number' and w > 0 and h > 0 then\n"
+    "      cand[#cand + 1] = {cx = x + w * 0.5, cy = y + h * 0.5}\n"
+    "    end\n"
+    "  end\n"
+    "  local sel = host.selection\n"
+    "  if sel and sel.bounds and sel.count and sel.count > 0 then\n"
+    "    for i = 1, sel.count do\n"
+    "      local b = sel.bounds[i]\n"
+    "      local ch = b and b.choice\n"
+    "      if ch and ch.enabled and not ch.blank and b.x then add(b.x, b.y, b.w, b.h) end\n"
+    "    end\n"
+    "  end\n"
+    "  if #cand == 0 and vm.gfx and vm.gfx.button_group then\n"
+    "    if vm.pending and vm.pending.kind == 'object_button' and type(vm.pending.poll) == 'function' and debug and debug.getupvalue then\n"
+    "      for i = 1, 64 do\n"
+    "        local name, v = debug.getupvalue(vm.pending.poll, i)\n"
+    "        if name == nil then break end\n"
+    "        local okb, list = pcall(function() return vm.gfx:button_group(v) end)\n"
+    "        if okb and type(list) == 'table' and #list > 0 and type(list[1]) == 'table' and type(list[1].x) == 'number' then\n"
+    "          for _, b in ipairs(list) do add(b.x, b.y, b.w, b.h) end\n"
+    "          break\n"
+    "        end\n"
+    "      end\n"
+    "    end\n"
+    "    if #cand == 0 then\n"
+    "      for gi = 0, 12 do\n"
+    "        local okb, list = pcall(function() return vm.gfx:button_group(gi) end)\n"
+    "        if okb and type(list) == 'table' then\n"
+    "          for _, b in ipairs(list) do add(b.x, b.y, b.w, b.h) end\n"
+    "        end\n"
+    "      end\n"
+    "    end\n"
+    "  end\n"
+    "  if #cand == 0 then if TRACE_NAV then engine:debug('nav ' .. tostring(dir) .. ' no candidates pending=' .. tostring(vm.pending and vm.pending.kind) .. ' sel=' .. tostring(host.selection ~= nil) .. ' gfx=' .. tostring(vm.gfx ~= nil)) end return nil end\n"
+    "  local dx, dy = 0, 0\n"
+    "  if dir == 'up' then dy = -1 elseif dir == 'down' then dy = 1 elseif dir == 'left' then dx = -1 elseif dir == 'right' then dx = 1 else return nil end\n"
+    "  local best, bestScore = nil, 1e30\n"
+    "  for _, c in ipairs(cand) do\n"
+    "    local vx, vy = c.cx - mx, c.cy - my\n"
+    "    local dv = vx * dx + vy * dy\n"
+    "    local dp = math.abs(vx * dy) + math.abs(vy * dx)\n"
+    "    local s = dv + 3.0 * dp\n"
+    "    if s < bestScore then bestScore = s; best = c end\n"
+    "  end\n"
+    "  local nextc, nextScore = nil, 1e30\n"
+    "  for _, c in ipairs(cand) do\n"
+    "    local vx, vy = c.cx - mx, c.cy - my\n"
+    "    local dv = vx * dx + vy * dy\n"
+    "    local dp = math.abs(vx * dy) + math.abs(vy * dx)\n"
+    "    if dv > 6 and c ~= best then\n"
+    "      local s = dv + 3.0 * dp\n"
+    "      if s < nextScore then nextScore = s; nextc = c end\n"
+    "    end\n"
+    "  end\n"
+    "  if not nextc then\n"
+    "    local minDv = nil\n"
+    "    for _, c in ipairs(cand) do\n"
+    "      local vx, vy = c.cx - mx, c.cy - my\n"
+    "      local dv = vx * dx + vy * dy\n"
+    "      if dv <= 0 and (minDv == nil or dv < minDv) then minDv = dv end\n"
+    "    end\n"
+    "    if minDv then\n"
+    "      local bestDp = 1e30\n"
+    "      for _, c in ipairs(cand) do\n"
+    "        local vx, vy = c.cx - mx, c.cy - my\n"
+    "        local dv = vx * dx + vy * dy\n"
+    "        local dp = math.abs(vx * dy) + math.abs(vy * dx)\n"
+    "        if dv <= minDv + 1.0 and dp < bestDp then bestDp = dp; nextc = c end\n"
+    "      end\n"
+    "    end\n"
+    "  end\n"
+    "  if not nextc then return nil end\n"
+    "  if TRACE_NAV then engine:debug('nav dir=' .. tostring(dir) .. ' cand=' .. #cand .. ' -> ' .. tostring(nextc.cx) .. ',' .. tostring(nextc.cy)) end\n"
+    "  return nextc.cx, nextc.cy\n"
     "end\n";
 
 void handle_event(SDL_Event& e) {
@@ -1903,8 +2071,18 @@ void handle_event(SDL_Event& e) {
             break;
         case SDL_KEYDOWN:
             if (e.key.repeat) break;
+            {
+                static int kd_logs = 0;
+                if (kd_logs < 30) { ++kd_logs; llog("keydown sym=%d", (int)e.key.keysym.sym); }
+            }
             if (e.key.keysym.sym == SDLK_F5) { quick_slot_action(true); break; }
             if (e.key.keysym.sym == SDLK_F9) { quick_slot_action(false); break; }
+#ifndef __SWITCH__
+            if (e.key.keysym.sym == SDLK_F1) { nav_action(0); break; }
+            if (e.key.keysym.sym == SDLK_F2) { nav_action(1); break; }
+            if (e.key.keysym.sym == SDLK_F3) { nav_action(2); break; }
+            if (e.key.keysym.sym == SDLK_F4) { nav_action(3); break; }
+#endif
             {
                 int vk = sdl_to_vk(e.key.keysym.sym);
                 if (vk >= 0) set_key(vk, true);
@@ -2088,11 +2266,19 @@ void switch_pad_poll() {
     };
     // stage units: 2560x1920; full sweep in ~1.2s at full deflection
     move(ls.x, ls.y, 36.0f);
-    // dpad (also reported as buttons) moves the cursor too
-    if (held & HidNpadButton_Left)  g->mouse_x = std::max(0.0f, g->mouse_x - 14.0f);
-    if (held & HidNpadButton_Right) g->mouse_x = std::min((float)g->stage_w, g->mouse_x + 14.0f);
-    if (held & HidNpadButton_Up)    g->mouse_y = std::max(0.0f, g->mouse_y - 14.0f);
-    if (held & HidNpadButton_Down)  g->mouse_y = std::min((float)g->stage_h, g->mouse_y + 14.0f);
+    // d-pad: one navigation step per press. Jumps the virtual cursor onto the
+    // next selectable item of the active menu (title / settings / choices) so
+    // the highlight moves immediately; outside menus it pans the cursor.
+    auto step = [](u64 bit, int dir, float fx, float fy) {
+        if (!(down & bit)) return;
+        if (nav_action(dir)) return;
+        g->mouse_x = std::max(0.0f, std::min((float)g->stage_w, g->mouse_x + fx));
+        g->mouse_y = std::max(0.0f, std::min((float)g->stage_h, g->mouse_y + fy));
+    };
+    step(HidNpadButton_Up, 0, 0.0f, -128.0f);
+    step(HidNpadButton_Down, 1, 0.0f, 128.0f);
+    step(HidNpadButton_Left, 2, -96.0f, 0.0f);
+    step(HidNpadButton_Right, 3, 96.0f, 0.0f);
     // right stick: fast cursor for menus
     {
         const int rdz = 12000;
@@ -2346,6 +2532,7 @@ int boot_and_run() {
 
     // ---- frame loop -----------------------------------------------------
     run_lua_chunk(kQuickHelpers, "=quick_helpers");
+    if (trace_on()) run_lua_chunk("TRACE_NAV=true", "=trace");
 #ifndef __SWITCH__
     open_controller();
 #endif
@@ -2398,7 +2585,10 @@ int boot_and_run() {
 
         for (int k = 0; k < 256; ++k) g->key_prev[k] = g->key_down[k];
 
-        render_scene();
+        if (g->dirty || g->trans_active || g->video_playing) {
+            render_scene();
+            g->dirty = false;
+        }
         double pt4 = pf_ms();
         g->pf_render += pt4 - pt3;
 
