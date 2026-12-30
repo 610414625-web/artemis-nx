@@ -22,6 +22,10 @@
 #include <SDL_mixer.h>
 #include <SDL_ttf.h>
 
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
 extern "C" {
 // Explicit path: the executable also links the bundled Lua 5.4 (artc_lua),
 // whose headers live under third_party/lua and would otherwise shadow these.
@@ -1920,10 +1924,82 @@ void poll_events() {
     // keys are cleared here so they stay true for exactly one frame.
 }
 
-void controller_stick_update() {
 #ifdef __SWITCH__
-    // libnx: pad state (dpad also reported as joystick hats in SDL)
+static PadState s_pad;
+static bool s_pad_tried = false;
+
+// Direct libnx HID polling: reliable on hardware and in emulators, independent
+// of whether SDL's gamecontroller mapping is available for Switch pads.
+void switch_pad_poll() {
+    if (!s_pad_tried) {
+        s_pad_tried = true;
+        padInitializeDefault(&s_pad);
+        llog("switch pad initialized");
+    }
+    padUpdate(&s_pad);
+    const u64 down = padGetButtonsDown(&s_pad);
+    const u64 up = padGetButtonsUp(&s_pad);
+    const u64 held = padGetButtons(&s_pad);
+    static const struct { u64 bit; int vk; } map[] = {
+        {HidNpadButton_A, 1},        {HidNpadButton_B, 2},
+        {HidNpadButton_X, 17},       {HidNpadButton_Y, 32},
+        {HidNpadButton_Plus, 27},    {HidNpadButton_Minus, 13},
+        {HidNpadButton_Up, 38},      {HidNpadButton_Down, 40},
+        {HidNpadButton_Left, 37},    {HidNpadButton_Right, 39},
+        {HidNpadButton_L, 33},       {HidNpadButton_R, 34},
+        {HidNpadButton_ZL, 17},      {HidNpadButton_ZR, 17},
+        {HidNpadButton_StickL, 32},  {HidNpadButton_StickR, 2},
+    };
+    for (const auto& m : map) {
+        if (down & m.bit) set_key(m.vk, true);
+        if (up & m.bit) set_key(m.vk, false);
+        (void)held;
+    }
+    const HidAnalogStickState ls = padGetStickPos(&s_pad, 0);
+    const HidAnalogStickState rs = padGetStickPos(&s_pad, 1);
+    {
+        static int pad_logs = 0;
+        if ((down || std::abs(ls.x) > 12000 || std::abs(ls.y) > 12000) && pad_logs < 40) {
+            ++pad_logs;
+            llog("pad down=%llx ls=%d,%d rs=%d,%d mouse=%.0f,%.0f", (unsigned long long)down,
+                 (int)ls.x, (int)ls.y, (int)rs.x, (int)rs.y, g->mouse_x, g->mouse_y);
+        }
+    }
+    auto move = [](int ax, int ay, float speed) {
+        const int dz = 4000;
+        float vx = 0.0f, vy = 0.0f;
+        if (std::abs(ax) > dz) {
+            float t = ((float)ax - (ax > 0 ? dz : -dz)) / (32767.0f - dz);
+            vx = t * t * t;  // soft curve near the deadzone
+            if (ax < 0) vx = -vx;
+        }
+        if (std::abs(ay) > dz) {
+            float t = ((float)ay - (ay > 0 ? dz : -dz)) / (32767.0f - dz);
+            vy = t * t * t;
+            if (ay < 0) vy = -vy;
+        }
+        if (vx != 0.0f || vy != 0.0f) {
+            g->mouse_x = std::max(0.0f, std::min((float)g->stage_w, g->mouse_x + vx * speed));
+            g->mouse_y = std::max(0.0f, std::min((float)g->stage_h, g->mouse_y + vy * speed));
+        }
+    };
+    // stage units: 2560x1920; full sweep in ~1.2s at full deflection
+    move(ls.x, ls.y, 36.0f);
+    // dpad (also reported as buttons) moves the cursor too
+    if (held & HidNpadButton_Left)  g->mouse_x = std::max(0.0f, g->mouse_x - 14.0f);
+    if (held & HidNpadButton_Right) g->mouse_x = std::min((float)g->stage_w, g->mouse_x + 14.0f);
+    if (held & HidNpadButton_Up)    g->mouse_y = std::max(0.0f, g->mouse_y - 14.0f);
+    if (held & HidNpadButton_Down)  g->mouse_y = std::min((float)g->stage_h, g->mouse_y + 14.0f);
+    // right stick: fast cursor for menus
+    {
+        const int rdz = 12000;
+        if (std::abs(rs.x) > rdz) g->mouse_x = std::max(0.0f, std::min((float)g->stage_w, g->mouse_x + (rs.x > 0 ? 24.0f : -24.0f)));
+        if (std::abs(rs.y) > rdz) g->mouse_y = std::max(0.0f, std::min((float)g->stage_h, g->mouse_y + (rs.y > 0 ? 24.0f : -24.0f)));
+    }
+}
 #endif
+
+void controller_stick_update() {
     if (!g->pad) return;
     const int dz = 8000;
     int ax = SDL_GameControllerGetAxis(g->pad, SDL_CONTROLLER_AXIS_LEFTX);
@@ -2163,9 +2239,16 @@ int boot_and_run() {
     }
 
     // ---- frame loop -----------------------------------------------------
+#ifndef __SWITCH__
+    open_controller();
+#endif
     while (g->running) {
         Uint32 frame_start = SDL_GetTicks();
         poll_events();
+        controller_stick_update();
+#ifdef __SWITCH__
+        switch_pad_poll();
+#endif
 
         // input edges
         for (int k = 0; k < 256; ++k) {
