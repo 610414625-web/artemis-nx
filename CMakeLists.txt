@@ -46,6 +46,43 @@ add_library(artc_lua STATIC ${LUA_SOURCES})
 target_include_directories(artc_lua PUBLIC ${ARTC_THIRD_PARTY}/lua)
 set_target_properties(artc_lua PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# ---- Lua 5.1.5: runtime for Lua-host titles (their scripts target Lua 5.1) --
+set(LUA51_DIR ${ARTC_THIRD_PARTY}/lua51/src)
+set(LUA51_SOURCES
+    ${LUA51_DIR}/lapi.c
+    ${LUA51_DIR}/lcode.c
+    ${LUA51_DIR}/ldebug.c
+    ${LUA51_DIR}/ldo.c
+    ${LUA51_DIR}/ldump.c
+    ${LUA51_DIR}/lfunc.c
+    ${LUA51_DIR}/lgc.c
+    ${LUA51_DIR}/llex.c
+    ${LUA51_DIR}/lmem.c
+    ${LUA51_DIR}/lobject.c
+    ${LUA51_DIR}/lopcodes.c
+    ${LUA51_DIR}/lparser.c
+    ${LUA51_DIR}/lstate.c
+    ${LUA51_DIR}/lstring.c
+    ${LUA51_DIR}/ltable.c
+    ${LUA51_DIR}/ltm.c
+    ${LUA51_DIR}/lundump.c
+    ${LUA51_DIR}/lvm.c
+    ${LUA51_DIR}/lzio.c
+    ${LUA51_DIR}/lauxlib.c
+    ${LUA51_DIR}/lbaselib.c
+    ${LUA51_DIR}/ldblib.c
+    ${LUA51_DIR}/liolib.c
+    ${LUA51_DIR}/lmathlib.c
+    ${LUA51_DIR}/loslib.c
+    ${LUA51_DIR}/lstrlib.c
+    ${LUA51_DIR}/ltablib.c
+    ${LUA51_DIR}/linit.c
+    ${LUA51_DIR}/loadlib.c
+)
+add_library(artc_lua51 STATIC ${LUA51_SOURCES})
+target_include_directories(artc_lua51 PUBLIC ${LUA51_DIR})
+set_target_properties(artc_lua51 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # ---- Pure C++ core: no SDL include is allowed in this directory ------------
 set(ARTC_CORE_SOURCES
     ${ARTC_ROOT}/src/core/Config.cpp

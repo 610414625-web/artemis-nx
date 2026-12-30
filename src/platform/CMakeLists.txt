@@ -6,12 +6,13 @@ set(ARTC_PLATFORM_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/SaveManager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Settings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Gallery.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/LuaHost.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
 )
 
 add_executable(artemis_runner ${ARTC_PLATFORM_SOURCES})
 target_compile_definitions(artemis_runner PRIVATE SDL_MAIN_HANDLED)
-target_link_libraries(artemis_runner PRIVATE artc_core)
+target_link_libraries(artemis_runner PRIVATE artc_core artc_lua51)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
     find_package(PkgConfig REQUIRED)
@@ -37,7 +38,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
     # romfs because Ryujinx throws when a no-romfs NRO opens the romfs service.
     add_executable(artemis_runner_nro ${ARTC_PLATFORM_SOURCES})
     target_compile_definitions(artemis_runner_nro PRIVATE SDL_MAIN_HANDLED ARTC_NRO=1)
-    target_link_libraries(artemis_runner_nro PRIVATE artc_core)
+    target_link_libraries(artemis_runner_nro PRIVATE artc_core artc_lua51)
     artc_link_switch(artemis_runner_nro)
 
     set(ARTC_NRO "${CMAKE_BINARY_DIR}/artemis_runner.nro")

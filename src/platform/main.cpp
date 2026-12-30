@@ -25,6 +25,7 @@
 #include "Gallery.hpp"
 #include "GameSelector.hpp"
 #include "InputHandler.hpp"
+#include "LuaHost.hpp"
 #include "LuaLoader.hpp"
 #include "Renderer.hpp"
 #include "SaveManager.hpp"
@@ -231,6 +232,22 @@ int main(int argc, char** argv) {
     tlog("IMG_Init done");
     TTF_Init();
     tlog("TTF_Init done");
+
+    // Titles whose scenario is a Lua program (system/first.iet [lua] + engine
+    // tag API) cannot run on the .ast driven core; they use the LuaHost
+    // runtime instead.
+    if (artc::lua_host_applicable(options.root.string())) {
+        tlog("LuaHost title detected");
+        artc::lua_host_set_args(argc, argv);
+        const int rc = artc::run_lua_host(options.root.string(), options.width, options.height);
+        TTF_Quit();
+        IMG_Quit();
+        SDL_Quit();
+#ifdef __SWITCH__
+        if (romfs_mounted) romfsExit();
+#endif
+        return rc;
+    }
 
     int exit_code = 0;
     SDL_Window* window = nullptr;
