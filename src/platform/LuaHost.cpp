@@ -73,6 +73,11 @@ constexpr int kCanvasH = 960;
 std::string g_log_path;
 FILE* g_log = nullptr;
 
+double pf_ms() {
+    static double freq = (double)SDL_GetPerformanceFrequency();
+    return (double)SDL_GetPerformanceCounter() * 1000.0 / freq;
+}
+
 void llog(const char* fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -381,6 +386,12 @@ struct Host {
 
     // exe parameters exposed through var system="get_exe_parameter"
     std::map<std::string, std::string> exe_args;
+
+    // profiling (accumulated over a log window)
+    double pf_ev = 0, pf_audio = 0, pf_lua = 0, pf_render = 0, pf_wait = 0;
+    int pf_frames = 0;
+    std::map<std::string, double> fn_time;
+    long long cnt_file = 0, cnt_exists = 0, cnt_var = 0;
 
     // debug screenshots
     std::string shot_dir;
@@ -1598,6 +1609,7 @@ int l_now(lua_State* L) {
 }
 
 int l_var(lua_State* L) {
+    g->cnt_var++;
     const char* name = lua_tostring(L, 2);
     if (!name) { lua_pushnil(L); return 1; }
     auto it = g->vars.find(name);
@@ -1612,6 +1624,7 @@ int l_tag(lua_State* L) {
 }
 
 int l_file(lua_State* L) {
+    g->cnt_file++;
     const char* path = lua_tostring(L, 2);
     if (!path) { lua_pushnil(L); return 1; }
     std::string data;
@@ -1625,6 +1638,7 @@ int l_file(lua_State* L) {
 }
 
 int l_is_file_exists(lua_State* L) {
+    g->cnt_exists++;
     const char* path = lua_tostring(L, 2);
     bool ok = path && file_exists(join_path(g->root, path));
     lua_pushboolean(L, ok);
@@ -1829,6 +1843,59 @@ void open_controller() {
     }
 }
 
+// Quick save / quick load: drive the game's own slot save system through the
+// runtime entry point (RL_BOOT.state().vm.save) so we don't duplicate any of
+// its serialization. Uses the last regular save slot as the quick slot.
+void quick_slot_action(bool save) {
+    lua_State* L = g->L;
+    if (!L) return;
+    int top = lua_gettop(L);
+    lua_getglobal(L, save ? "__kud_quick_save" : "__kud_quick_load");
+    if (!lua_isfunction(L, -1)) {
+        llog("quick action: helper missing");
+        lua_settop(L, top);
+        return;
+    }
+    if (lua_pcall(L, 0, 2, 0) != 0) {
+        llog("quick %s error: %s", save ? "save" : "load", lua_tostring(L, -1));
+        lua_settop(L, top);
+        return;
+    }
+    bool ok = lua_toboolean(L, -2) != 0;
+    const char* msg = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
+    llog("quick %s -> %s (%s)", save ? "save" : "load", ok ? "ok" : "FAILED", msg ? msg : "");
+    lua_settop(L, top);
+}
+
+const char* kQuickHelpers =
+    "function __kud_quick_slot()\n"
+    "  local g = RL_BOOT and RL_BOOT.state and RL_BOOT.state()\n"
+    "  local vm = g and g.vm\n"
+    "  local c = vm and vm.sys and vm.sys.config and vm.sys.config.SAVE_CNT\n"
+    "  if type(c) == 'table' then c = c[1] end\n"
+    "  c = tonumber(c) or 100\n"
+    "  if c < 2 then c = 100 end\n"
+    "  return c - 1\n"
+    "end\n"
+    "function __kud_quick_save()\n"
+    "  local g = RL_BOOT and RL_BOOT.state and RL_BOOT.state()\n"
+    "  local vm = g and g.vm\n"
+    "  if not (vm and vm.save) then return false, 'no save system' end\n"
+    "  local slot = __kud_quick_slot()\n"
+    "  local ok, res = pcall(vm.save.save_slot, slot)\n"
+    "  if not ok then return false, tostring(res) end\n"
+    "  return res and true or false, 'slot ' .. tostring(slot)\n"
+    "end\n"
+    "function __kud_quick_load()\n"
+    "  local g = RL_BOOT and RL_BOOT.state and RL_BOOT.state()\n"
+    "  local vm = g and g.vm\n"
+    "  if not (vm and vm.save) then return false, 'no save system' end\n"
+    "  local slot = __kud_quick_slot()\n"
+    "  local ok, res = pcall(vm.save.load_slot, slot)\n"
+    "  if not ok then return false, tostring(res) end\n"
+    "  return res and true or false, 'slot ' .. tostring(slot)\n"
+    "end\n";
+
 void handle_event(SDL_Event& e) {
     switch (e.type) {
         case SDL_QUIT:
@@ -1836,6 +1903,8 @@ void handle_event(SDL_Event& e) {
             break;
         case SDL_KEYDOWN:
             if (e.key.repeat) break;
+            if (e.key.keysym.sym == SDLK_F5) { quick_slot_action(true); break; }
+            if (e.key.keysym.sym == SDLK_F9) { quick_slot_action(false); break; }
             {
                 int vk = sdl_to_vk(e.key.keysym.sym);
                 if (vk >= 0) set_key(vk, true);
@@ -1848,6 +1917,32 @@ void handle_event(SDL_Event& e) {
         }
         case SDL_MOUSEMOTION:
             window_to_stage(e.motion.x, e.motion.y, g->mouse_x, g->mouse_y);
+            break;
+        case SDL_FINGERDOWN: {
+            // touchscreen: tap = move virtual cursor there + left click
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(g->window, &ww, &wh);
+            window_to_stage((int)std::lround(e.tfinger.x * ww), (int)std::lround(e.tfinger.y * wh),
+                            g->mouse_x, g->mouse_y);
+            set_key(1, true);
+            {
+                static int fd_logs = 0;
+                if (fd_logs < 40) { ++fd_logs; llog("touch down at %.0f,%.0f (stage %.0f,%.0f)", e.tfinger.x * ww,
+                                                     e.tfinger.y * wh, g->mouse_x, g->mouse_y); }
+            }
+            break;
+        }
+        case SDL_FINGERMOTION: {
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(g->window, &ww, &wh);
+            window_to_stage((int)std::lround(e.tfinger.x * ww), (int)std::lround(e.tfinger.y * wh),
+                            g->mouse_x, g->mouse_y);
+            break;
+        }
+        case SDL_FINGERUP:
+            set_key(1, false);
+            break;
+        case SDL_MULTIGESTURE:
             break;
         case SDL_MOUSEBUTTONDOWN: {
             static int md_logs = 0;
@@ -1878,11 +1973,11 @@ void handle_event(SDL_Event& e) {
         case SDL_CONTROLLERBUTTONDOWN:
             switch (e.cbutton.button) {
                 case SDL_CONTROLLER_BUTTON_A: set_key(1, true); break;
-                case SDL_CONTROLLER_BUTTON_B: set_key(2, true); break;
-                case SDL_CONTROLLER_BUTTON_X: set_key(17, true); break;
-                case SDL_CONTROLLER_BUTTON_Y: set_key(32, true); break;
+                case SDL_CONTROLLER_BUTTON_B: set_key(32, true); break;
+                case SDL_CONTROLLER_BUTTON_X: quick_slot_action(true); break;
+                case SDL_CONTROLLER_BUTTON_Y: quick_slot_action(false); break;
                 case SDL_CONTROLLER_BUTTON_START: set_key(27, true); break;
-                case SDL_CONTROLLER_BUTTON_BACK: set_key(13, true); break;
+                case SDL_CONTROLLER_BUTTON_BACK: set_key(27, true); break;
                 case SDL_CONTROLLER_BUTTON_DPAD_UP: set_key(38, true); break;
                 case SDL_CONTROLLER_BUTTON_DPAD_DOWN: set_key(40, true); break;
                 case SDL_CONTROLLER_BUTTON_DPAD_LEFT: set_key(37, true); break;
@@ -1895,11 +1990,9 @@ void handle_event(SDL_Event& e) {
         case SDL_CONTROLLERBUTTONUP:
             switch (e.cbutton.button) {
                 case SDL_CONTROLLER_BUTTON_A: set_key(1, false); break;
-                case SDL_CONTROLLER_BUTTON_B: set_key(2, false); break;
-                case SDL_CONTROLLER_BUTTON_X: set_key(17, false); break;
-                case SDL_CONTROLLER_BUTTON_Y: set_key(32, false); break;
+                case SDL_CONTROLLER_BUTTON_B: set_key(32, false); break;
                 case SDL_CONTROLLER_BUTTON_START: set_key(27, false); break;
-                case SDL_CONTROLLER_BUTTON_BACK: set_key(13, false); break;
+                case SDL_CONTROLLER_BUTTON_BACK: set_key(27, false); break;
                 case SDL_CONTROLLER_BUTTON_DPAD_UP: set_key(38, false); break;
                 case SDL_CONTROLLER_BUTTON_DPAD_DOWN: set_key(40, false); break;
                 case SDL_CONTROLLER_BUTTON_DPAD_LEFT: set_key(37, false); break;
@@ -1910,9 +2003,7 @@ void handle_event(SDL_Event& e) {
             }
             break;
         case SDL_CONTROLLERAXISMOTION:
-            if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) {
-                set_key(17, e.caxis.value > 16000);
-            } else if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+            if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
                 set_key(17, e.caxis.value > 16000);
             }
             break;
@@ -1944,21 +2035,29 @@ void switch_pad_poll() {
     const u64 down = padGetButtonsDown(&s_pad);
     const u64 up = padGetButtonsUp(&s_pad);
     const u64 held = padGetButtons(&s_pad);
+    // Button map (matching the console-style reference table):
+    //   A  = confirm / advance dialogue      -> mouse left click (1)
+    //   B  = toggle text window              -> space (32)
+    //   X  = quick save                      -> action (last save slot)
+    //   Y  = quick load                      -> action (last save slot)
+    //   + / -  = open menu                   -> escape (27)
+    //   L / R  = page up / page down         -> 33 / 34
+    //   ZR = skip (hold)                     -> ctrl (17)
+    //   ZL = menu (secondary)                -> right click (2)
+    //   d-pad / sticks = move the cursor / navigate (handled below)
     static const struct { u64 bit; int vk; } map[] = {
-        {HidNpadButton_A, 1},        {HidNpadButton_B, 2},
-        {HidNpadButton_X, 17},       {HidNpadButton_Y, 32},
-        {HidNpadButton_Plus, 27},    {HidNpadButton_Minus, 13},
-        {HidNpadButton_Up, 38},      {HidNpadButton_Down, 40},
-        {HidNpadButton_Left, 37},    {HidNpadButton_Right, 39},
+        {HidNpadButton_A, 1},        {HidNpadButton_B, 32},
+        {HidNpadButton_Plus, 27},    {HidNpadButton_Minus, 27},
         {HidNpadButton_L, 33},       {HidNpadButton_R, 34},
-        {HidNpadButton_ZL, 17},      {HidNpadButton_ZR, 17},
-        {HidNpadButton_StickL, 32},  {HidNpadButton_StickR, 2},
+        {HidNpadButton_ZR, 17},      {HidNpadButton_ZL, 2},
     };
     for (const auto& m : map) {
         if (down & m.bit) set_key(m.vk, true);
         if (up & m.bit) set_key(m.vk, false);
         (void)held;
     }
+    if (down & HidNpadButton_X) quick_slot_action(true);
+    if (down & HidNpadButton_Y) quick_slot_action(false);
     const HidAnalogStickState ls = padGetStickPos(&s_pad, 0);
     const HidAnalogStickState rs = padGetStickPos(&s_pad, 1);
     {
@@ -2046,10 +2145,13 @@ void call_lua_function(const std::string& fn) {
         return;
     }
     lua_getglobal(L, "engine");
+    double t0 = pf_ms();
     if (lua_pcall(L, 1, 0, 0) != 0) {
         llog("calllua %s error: %s", fn.c_str(), lua_tostring(L, -1));
     }
+    double dt = pf_ms() - t0;
     lua_settop(L, top);
+    g->fn_time[fn] += dt;
 }
 
 // ---------------------------------------------------------------------------
@@ -2243,16 +2345,20 @@ int boot_and_run() {
     }
 
     // ---- frame loop -----------------------------------------------------
+    run_lua_chunk(kQuickHelpers, "=quick_helpers");
 #ifndef __SWITCH__
     open_controller();
 #endif
     while (g->running) {
         Uint32 frame_start = SDL_GetTicks();
+        double pt0 = pf_ms();
         poll_events();
         controller_stick_update();
 #ifdef __SWITCH__
         switch_pad_poll();
 #endif
+        double pt1 = pf_ms();
+        g->pf_ev += pt1 - pt0;
 
         // input edges
         for (int k = 0; k < 256; ++k) {
@@ -2266,6 +2372,8 @@ int boot_and_run() {
             else { Track* t = find_track(n.id); if (t) invoke_lua_callback(*t); }
         }
         g->finished_notes.clear();
+        double pt2 = pf_ms();
+        g->pf_audio += pt2 - pt1;
 
         // video playback progress
         if (g->video_playing) {
@@ -2281,6 +2389,8 @@ int boot_and_run() {
             call_lua_function(g->on_enter_frame);
         }
         g->override_key.clear();
+        double pt3 = pf_ms();
+        g->pf_lua += pt3 - pt2;
 
         // wheel keys are single-frame edges
         if (g->key_down[136]) g->key_down[136] = false;
@@ -2289,13 +2399,39 @@ int boot_and_run() {
         for (int k = 0; k < 256; ++k) g->key_prev[k] = g->key_down[k];
 
         render_scene();
+        double pt4 = pf_ms();
+        g->pf_render += pt4 - pt3;
 
-        Uint32 elapsed = SDL_GetTicks() - frame_start;
-        if (elapsed < 16) SDL_Delay(16 - elapsed);
+        // frame pacing: target 16.67ms per frame when vsync is not blocking
+        {
+            double el = pf_ms() - pt0;
+            if (el < 15.5) { SDL_Delay((Uint32)(15.5 - el)); }
+            g->pf_wait += pf_ms() - pt4;
+        }
         g->frame++;
+        g->pf_frames++;
         if (g->frame % 120 == 0) {
-            llog("frames=%d layers=%d vars=%d glyphs=%d", g->frame, (int)g->layers.size(),
-                 (int)g->vars.size(), (int)g->glyphs.size());
+            int n = g->pf_frames > 0 ? g->pf_frames : 1;
+            llog("frames=%d layers=%d vars=%d glyphs=%d perf(ms/frame): ev=%.2f audio=%.2f lua=%.2f render=%.2f wait=%.2f total=%.1f",
+                 g->frame, (int)g->layers.size(), (int)g->vars.size(), (int)g->glyphs.size(),
+                 g->pf_ev / n, g->pf_audio / n, g->pf_lua / n, g->pf_render / n, g->pf_wait / n,
+                 (g->pf_ev + g->pf_audio + g->pf_lua + g->pf_render + g->pf_wait) / n);
+            {
+                std::vector<std::pair<double, std::string>> top;
+                for (auto& kv : g->fn_time) top.push_back({kv.second, kv.first});
+                std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                std::string s = "perf fn:";
+                for (size_t i = 0; i < top.size() && i < 4; ++i) {
+                    char b[128];
+                    std::snprintf(b, sizeof(b), " %s=%.2f", top[i].second.c_str(), top[i].first / n);
+                    s += b;
+                }
+                llog("%s | file=%lld exists=%lld var=%lld", s.c_str(), g->cnt_file, g->cnt_exists, g->cnt_var);
+            }
+            g->pf_ev = g->pf_audio = g->pf_lua = g->pf_render = g->pf_wait = 0;
+            g->pf_frames = 0;
+            g->fn_time.clear();
+            g->cnt_file = g->cnt_exists = g->cnt_var = 0;
         }
     }
     return 0;
@@ -2364,26 +2500,70 @@ int run_lua_host(const std::string& root, int window_w, int window_h) {
     if (const char* sm = std::getenv("LUAHOST_SHOT_MAX")) host.shot_max = std::atoi(sm);
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 #ifdef __SWITCH__
-    host.window = SDL_CreateWindow("Kud Wafter", 0, 0, 1280, 720, SDL_WINDOW_FULLSCREEN);
+    // SDL_WINDOW_OPENGL is required by the Switch SDL2 video driver to create
+    // a GLES context; without it SDL_CreateRenderer falls back to the software
+    // renderer, which is unusably slow on the console's CPU.
+    host.window = SDL_CreateWindow("Kud Wafter", 0, 0, 1280, 720, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_OPENGL);
 #else
     int ww = window_w > 0 ? window_w : 960;
     int wh = window_h > 0 ? window_h : 720;
     host.window = SDL_CreateWindow("Kud Wafter", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                   ww, wh, SDL_WINDOW_RESIZABLE);
+                                   ww, wh, SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL);
 #endif
     if (!host.window) {
         llog("SDL_CreateWindow failed: %s", SDL_GetError());
         return 1;
     }
-    llog("window created");
-    host.renderer = SDL_CreateRenderer(host.window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!host.renderer) host.renderer = SDL_CreateRenderer(host.window, -1, SDL_RENDERER_ACCELERATED);
-    if (!host.renderer) host.renderer = SDL_CreateRenderer(host.window, -1, 0);
+    llog("window created videodriver=%s", SDL_GetCurrentVideoDriver());
+    {
+        int nd = SDL_GetNumRenderDrivers();
+        std::string names;
+        for (int i = 0; i < nd; ++i) {
+            SDL_RendererInfo ri;
+            if (SDL_GetRenderDriverInfo(i, &ri) == 0) { names += ri.name; names += " "; }
+        }
+        llog("render drivers (%d): %s", nd, names.c_str());
+    }
+    // Prefer explicit accelerated drivers (looked up by driver name, since the
+    // SDL_CreateRenderer index is a position in the driver list).
+    {
+        static const char* prefer[] = {"opengles2", "opengl", "opengles", nullptr};
+        int nd = SDL_GetNumRenderDrivers();
+        for (int pi = 0; prefer[pi] && !host.renderer; ++pi) {
+            for (int i = 0; i < nd && !host.renderer; ++i) {
+                SDL_RendererInfo ri;
+                if (SDL_GetRenderDriverInfo(i, &ri) != 0 || !ri.name) continue;
+                if (std::strcmp(ri.name, prefer[pi]) != 0) continue;
+                host.renderer = SDL_CreateRenderer(host.window, i, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+                if (!host.renderer) host.renderer = SDL_CreateRenderer(host.window, i, SDL_RENDERER_ACCELERATED);
+                llog("renderer try '%s' (index %d): %s", prefer[pi], i, host.renderer ? "ok" : SDL_GetError());
+            }
+        }
+    }
+    if (!host.renderer) {
+        host.renderer = SDL_CreateRenderer(host.window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (!host.renderer) host.renderer = SDL_CreateRenderer(host.window, -1, SDL_RENDERER_ACCELERATED);
+        if (!host.renderer) host.renderer = SDL_CreateRenderer(host.window, -1, 0);
+    }
     if (!host.renderer) {
         llog("SDL_CreateRenderer failed: %s", SDL_GetError());
         SDL_DestroyWindow(host.window);
         return 1;
+    }
+    {
+        SDL_RendererInfo ri;
+        std::memset(&ri, 0, sizeof(ri));
+        if (SDL_GetRendererInfo(host.renderer, &ri) == 0) {
+            llog("renderer in use: name=%s flags=0x%x %s max_tex=%dx%d", ri.name ? ri.name : "?",
+                 (unsigned)ri.flags, (ri.flags & SDL_RENDERER_SOFTWARE) ? "SOFTWARE!" : "accelerated",
+                 (int)ri.max_texture_width, (int)ri.max_texture_height);
+            if (ri.flags & SDL_RENDERER_SOFTWARE) {
+                llog("WARNING: software renderer selected; performance will be poor");
+                SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+            }
+        }
     }
     SDL_RenderSetLogicalSize(host.renderer, kCanvasW, kCanvasH);
     llog("renderer created");
