@@ -2269,7 +2269,7 @@ void switch_pad_poll() {
     // d-pad: one navigation step per press. Jumps the virtual cursor onto the
     // next selectable item of the active menu (title / settings / choices) so
     // the highlight moves immediately; outside menus it pans the cursor.
-    auto step = [](u64 bit, int dir, float fx, float fy) {
+    auto step = [down](u64 bit, int dir, float fx, float fy) {
         if (!(down & bit)) return;
         if (nav_action(dir)) return;
         g->mouse_x = std::max(0.0f, std::min((float)g->stage_w, g->mouse_x + fx));
