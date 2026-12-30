@@ -41,8 +41,13 @@ jobs:
 
       - name: Collect artifacts
         run: |
-          mkdir -p dist
+          mkdir -p dist/exefs
           find build-switch -name "*.nro" -exec cp {} dist/ \;
+          if [ -f build-switch/src/platform/artemis_runner.elf ]; then
+            $DEVKITPRO/tools/bin/elf2nso build-switch/src/platform/artemis_runner.elf dist/exefs/main
+          fi
+        env:
+          DEVKITPRO: /opt/devkitpro
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
