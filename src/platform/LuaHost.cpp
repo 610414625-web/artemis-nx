@@ -1806,6 +1806,10 @@ void window_to_stage(int wx, int wy, float& sx, float& sy) {
     const float ly = (wy - oy) / sc;
     sx = lx / kScale;
     sy = ly / kScale;
+    // keep the virtual cursor inside the stage (stray window-origin motion
+    // events would otherwise land it in the negative letterbox area)
+    sx = std::max(0.0f, std::min((float)g->stage_w, sx));
+    sy = std::max(0.0f, std::min((float)g->stage_h, sy));
     {
         static int w2s_logs = 0;
         if (w2s_logs < 12) {
